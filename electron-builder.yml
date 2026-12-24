@@ -30,9 +30,9 @@ mac:
         - x64
 dmg:
   title: 网盘整理
-  artifactName: "${productName}-${version}-${arch}.${ext}"
+  artifactName: "NetdiskOrganizer-${version}-${arch}.${ext}"
 pkg:
-  artifactName: "${productName}-${version}-${arch}.${ext}"
+  artifactName: "NetdiskOrganizer-${version}-${arch}.${ext}"
 
 win:
   icon: assets/app.ico
@@ -46,7 +46,7 @@ nsis:
   allowToChangeInstallationDirectory: false
   createDesktopShortcut: true
   createStartMenuShortcut: true
-  artifactName: "${productName}-Setup-${version}.${ext}"
+  artifactName: "NetdiskOrganizer-Setup-${version}.${ext}"
 
 linux:
   icon: assets/icon-512.png
@@ -60,4 +60,4 @@ linux:
     - target: deb
       arch:
         - x64
-  artifactName: "${productName}-${version}-${arch}.${ext}"
+  artifactName: "NetdiskOrganizer-${version}-${arch}.${ext}"
