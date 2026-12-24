@@ -18,14 +18,14 @@ jobs:
       matrix:
         include:
           - os: macos-latest
-            args: --mac dmg --arm64 --x64
             name: macos
+            cmd: npm run dist:mac
           - os: windows-latest
-            args: --win
             name: windows
+            cmd: npx electron-builder --win
           - os: ubuntu-latest
-            args: --linux
             name: linux
+            cmd: npx electron-builder --linux
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -38,7 +38,7 @@ jobs:
         if: matrix.name == 'linux'
         run: sudo apt-get update && sudo apt-get install -y libfuse2
       - name: Build installers
-        run: npx electron-builder ${{ matrix.args }}
+        run: ${{ matrix.cmd }}
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
