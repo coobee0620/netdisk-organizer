@@ -1,0 +1,62 @@
+appId: local.netdisk-organizer.app
+productName: 网盘整理
+copyright: 个人使用
+directories:
+  output: dist-installers
+  buildResources: assets
+# 只打包运行所需源码（纯 JS，无原生依赖），运行时用 Electron 自带 Node
+files:
+  - server/**/*
+  - public/**/*
+  - electron/**/*
+  - package.json
+asar: true
+electronVersion: 33.4.11
+publish: null
+afterPack: scripts/adhoc-sign.js
+
+mac:
+  category: public.app-category.utilities
+  icon: assets/app.icns
+  identity: null
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+    - target: pkg
+      arch:
+        - arm64
+        - x64
+dmg:
+  title: 网盘整理
+  artifactName: "${productName}-${version}-${arch}.${ext}"
+pkg:
+  artifactName: "${productName}-${version}-${arch}.${ext}"
+
+win:
+  icon: assets/app.ico
+  target:
+    - target: nsis
+      arch:
+        - x64
+nsis:
+  oneClick: true
+  perMachine: false
+  allowToChangeInstallationDirectory: false
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  artifactName: "${productName}-Setup-${version}.${ext}"
+
+linux:
+  icon: assets/icon-512.png
+  category: Utility
+  synopsis: 百度网盘文件整理工具
+  target:
+    - target: AppImage
+      arch:
+        - x64
+    - target: deb
+      arch:
+        - x64
+  artifactName: "${productName}-${version}-${arch}.${ext}"
