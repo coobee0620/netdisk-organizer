@@ -52,6 +52,7 @@ linux:
   icon: assets/icon-512.png
   category: Utility
   synopsis: 百度网盘文件整理工具
+  maintainer: coobee0620 <coobee0620@users.noreply.github.com>
   target:
     - target: AppImage
       arch:
