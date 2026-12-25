@@ -4,3 +4,18 @@ dist/
 *.log
 .DS_Store
 *.tmp
+
+# 安全：防止凭证/密钥误提交（应用数据目录本就在项目外，此处为额外防线）
+.env
+.env.*
+.npmrc
+*.pem
+*.key
+*.p12
+*.pfx
+*.keystore
+*.token
+token.json
+config.json
+secrets/
+credentials*

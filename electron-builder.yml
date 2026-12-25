@@ -11,7 +11,7 @@ files:
   - electron/**/*
   - package.json
 asar: true
-electronVersion: 33.4.11
+electronVersion: 45.8.2
 publish: null
 afterPack: scripts/adhoc-sign.js
 

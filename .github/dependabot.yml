@@ -1,0 +1,18 @@
+version: 2
+updates:
+  # npm 依赖（含构建链）每周检查安全/版本更新
+  - package-ecosystem: npm
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    labels:
+      - dependencies
+  # GitHub Actions 每周检查，配合 SHA 固定保持供应链更新
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    labels:
+      - ci
