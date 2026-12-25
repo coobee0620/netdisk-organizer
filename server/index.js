@@ -535,18 +535,35 @@ async function execute(ops, { allowTopLevel = false, title = '整理', record = 
           }
         }
         if (!payload.length) continue;
-        const { info, taskid } = await client.filemanager(op.type, payload);
-        payload.forEach((item, idx) => {
-          const o = batchOps[idx];
-          const r = info[idx];
-          const errno = r ? r.errno : taskid ? 0 : -1;
-          const good = errno === 0;
-          if (good) {
-            applyToSnapshot(o);
-            ok++;
-          } else failed++;
-          results.push({ op: o, ok: good, errno, message: good ? (taskid && !r ? '已提交异步任务' : '') : describeErrno(errno) });
-        });
+        // 批量调用带退避重试：限流(12/-33/20012)、异步任务冲突(111)、网络抖动等瞬时错误重试，
+        // 避免整批操作被静默丢弃（此前一次抛错会丢掉整批约 50 项，表现为“整理中断”）。
+        const retryable = (e) => (e instanceof BaiduApiError && (TRANSIENT_ERRNOS.includes(e.errno) || e.errno === 111)) || !(e instanceof BaiduApiError);
+        let settled = false;
+        for (let attempt = 0; attempt <= 4 && !settled; attempt++) {
+          try {
+            const { info, taskid } = await client.filemanager(op.type, payload);
+            payload.forEach((item, idx) => {
+              const o = batchOps[idx];
+              const r = info[idx];
+              const errno = r ? r.errno : taskid ? 0 : -1;
+              const good = errno === 0;
+              if (good) {
+                applyToSnapshot(o);
+                ok++;
+              } else failed++;
+              results.push({ op: o, ok: good, errno, message: good ? (taskid && !r ? '已提交异步任务' : '') : describeErrno(errno) });
+            });
+            settled = true;
+          } catch (e) {
+            if (retryable(e) && attempt < 4) {
+              await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+              continue;
+            }
+            // 重试耗尽或不可重试：整批逐项标记失败，绝不丢弃任何操作。
+            for (const o of batchOps) { failed++; results.push({ op: o, ok: false, errno: e.errno, message: e.message }); }
+            settled = true;
+          }
+        }
         continue;
       } else {
         throw new Error(`未知操作类型：${op.type}`);
@@ -978,7 +995,7 @@ function isBusy() {
   return !!(scan.running || automation.running || automation.resolving);
 }
 
-module.exports = { startServer, createServer, isBusy };
+module.exports = { startServer, createServer, isBusy, execute };
 
 if (require.main === module) {
   const wantElectron = process.argv.includes('--electron') || process.env.ELECTRON === '1';
