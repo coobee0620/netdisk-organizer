@@ -21,6 +21,7 @@ class BaiduApiError extends Error {
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const TRANSIENT_ERRNOS = [12, -33, 20012]; // 频控/瞬时错误，可退避重试
 
 /** 百度官方 category 编码 → 中文类别 */
 const CATEGORY_NAMES = { 1: '视频', 2: '音频', 3: '图片', 4: '文档', 5: '应用', 6: '其他', 7: '种子' };
@@ -230,13 +231,19 @@ class BaiduClient {
     let cur = '';
     for (const p of parts) {
       cur += '/' + p;
-      try {
-        await this.mkdir(cur, 0);
-        created.push(cur);
-        onCreated && onCreated(cur);
-      } catch (e) {
-        if (e.errno === -8) continue; // 已存在
-        throw e;
+      // 频控等瞬时错误退避重试：避免建目录时一次限流就中止整个整理任务。
+      let settled = false;
+      for (let attempt = 0; attempt <= 3 && !settled; attempt++) {
+        try {
+          await this.mkdir(cur, 0);
+          created.push(cur);
+          onCreated && onCreated(cur);
+          settled = true;
+        } catch (e) {
+          if (e.errno === -8) { settled = true; break; } // 已存在
+          if (TRANSIENT_ERRNOS.includes(e.errno) && attempt < 3) { await sleep(1500 * (attempt + 1)); continue; }
+          throw e;
+        }
       }
     }
     return created;

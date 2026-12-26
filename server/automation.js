@@ -763,7 +763,7 @@ class AutomationEngine {
       const moves = [];
       for (const f of extras) {
         const dest = quarantineDest(runId, f.path, scopeRoot);
-        await client.ensureDir(dest);
+        try { await client.ensureDir(dest); } catch (e) { this._recordFailures([{ path: f.path, message: '创建隔离目录失败：' + e.message }]); continue; }
         moves.push({ path: f.path, payload: { path: f.path, dest, newname: f.name }, after: () => { f.originalPath = f.path; f.quarantine = joinPath(dest, f.name); } });
       }
       await this._applyBatch(client, 'move', moves, '移入隔离区');
@@ -813,12 +813,27 @@ class AutomationEngine {
     for (const f of files) {
       const original = f.originalPath || f.path;
       const dest = parentOf(original);
-      await client.ensureDir(dest);
-      await client.filemanager('move', [{ path: f.quarantine, dest, newname: baseName(original) }]);
-      f.path = original;
-      f.name = baseName(original);
-      f.parent = dest;
-      delete f.quarantine;
+      try {
+        await client.ensureDir(dest);
+        let moved = false;
+        for (let attempt = 0; attempt <= 3 && !moved; attempt++) {
+          try {
+            await client.filemanager('move', [{ path: f.quarantine, dest, newname: baseName(original) }]);
+            moved = true;
+          } catch (e) {
+            if (e instanceof BaiduApiError && TRANSIENT_ERRNOS.includes(e.errno) && attempt < 3) { await sleep(1500 * (attempt + 1)); continue; }
+            throw e;
+          }
+        }
+        f.path = original;
+        f.name = baseName(original);
+        f.parent = dest;
+        delete f.quarantine;
+      } catch (e) {
+        // 单个还原失败不中止其余；该副本留在隔离区（下次运行可恢复），并记录失败。
+        this._recordFailures([{ path: f.quarantine, message: '还原失败：' + e.message }]);
+        this._log('restore_failed', { path: f.quarantine, original, message: e.message });
+      }
     }
   }
   _depth(p) {
@@ -997,7 +1012,7 @@ class AutomationEngine {
       const target = joinPath(root, category + (sub ? '/' + sub : '') + (baseRel ? '/' + baseRel : ''));
       if (target === unit.path || existing.has(target)) continue;
       const dest = parentOf(target);
-      await client.ensureDir(dest);
+      try { await client.ensureDir(dest); } catch (e) { this._recordFailures([{ path: unit.path, message: '创建分类目录失败：' + e.message }]); continue; }
       existing.add(target);
       moves.push({ path: unit.path, payload: { path: unit.path, dest, newname: unit.name }, after: () => this._moveInMemory(ctx, unit.path, target) });
     }
@@ -1005,7 +1020,7 @@ class AutomationEngine {
       const category = TOP_CATEGORIES.includes(f.label) ? f.label : '其他';
       const target = joinPath(root, category + '/' + f.name);
       if (existing.has(target)) continue;
-      await client.ensureDir(parentOf(target));
+      try { await client.ensureDir(parentOf(target)); } catch (e) { this._recordFailures([{ path: f.path, message: '创建分类目录失败：' + e.message }]); continue; }
       existing.add(target);
       moves.push({ path: f.path, payload: { path: f.path, dest: parentOf(target), newname: f.name }, after: () => this._moveInMemory(ctx, f.path, target) });
     }
@@ -1064,7 +1079,7 @@ class AutomationEngine {
           const moves = [];
           for (const f of extras) {
             const dest = quarantineDest(runId, f.path, scopeRoot);
-            await client.ensureDir(dest);
+            try { await client.ensureDir(dest); } catch (e) { this._recordFailures([{ path: f.path, message: '创建隔离目录失败：' + e.message }]); continue; }
             moves.push({ path: f.path, payload: { path: f.path, dest, newname: f.name }, after: () => { f.originalPath = f.path; f.quarantine = joinPath(dest, f.name); } });
           }
           await this._applyBatch(client, 'move', moves, '移入隔离区');
