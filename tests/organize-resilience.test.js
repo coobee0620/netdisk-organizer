@@ -34,8 +34,22 @@ test('ensureDir 遇频控退避重试后成功', async () => {
   let calls = 0;
   c.mkdir = async (p) => { calls++; if (calls === 1) throw new BaiduApiError('操作过于频繁', 12, {}); return { errno: 0, path: p }; };
   const created = await c.ensureDir('/a/b');
-  assert.ok(created.includes('/a') && created.includes('/a/b'));
-  assert.ok(calls >= 2, '应发生重试');
+  assert.ok(created.includes('/a/b'));
+  assert.equal(calls, 2, '应发生一次退避重试后成功');
+});
+
+test('ensureDir 不对 /apps 逐级 mkdir（真实百度对 /apps mkdir 返回 102），已存在 -8 视为成功', async () => {
+  const c = new BaiduClient('test-token');
+  const paths = [];
+  c.mkdir = async (p) => {
+    paths.push(p);
+    if (p === '/apps') throw new BaiduApiError('无权限', 102, {});
+    if (p === '/apps/网盘整理') throw new BaiduApiError('已存在', -8, {});
+    return { errno: 0, path: p };
+  };
+  await c.ensureDir('/apps/网盘整理/资料库');
+  await c.ensureDir('/apps/网盘整理');
+  assert.deepEqual(paths, ['/apps/网盘整理/资料库', '/apps/网盘整理'], '直接创建完整目标路径，不碰 /apps');
 });
 
 test('_restore 单个还原失败不中止其余，失败项留隔离区并记录', async () => {

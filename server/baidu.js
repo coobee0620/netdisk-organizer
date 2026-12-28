@@ -21,7 +21,51 @@ class BaiduApiError extends Error {
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const TRANSIENT_ERRNOS = [12, -33, 20012]; // 频控/瞬时错误，可退避重试
+// 官方公共错误码（2026-12 核对）+ 实测：31034 命中接口频控、20003 应用接口限流、12/-33/20012 频控或限流。
+const TRANSIENT_ERRNOS = [12, -33, 20003, 20012, 31034];
+// 111 是“有其他异步任务正在执行”，不是令牌失效，退避后重试即可。
+const RETRYABLE_ERRNOS = [...TRANSIENT_ERRNOS, 111];
+const TOKEN_ERRNOS = [110, -6, 20016, 20017, 31045, 20040];
+// 异步任务超时未确认（非百度官方码，本地约定）：不自动重试整批，避免重复移动/覆盖。
+const TASK_UNCONFIRMED_ERRNO = -1001;
+
+function isRetryableErrno(errno) {
+  return RETRYABLE_ERRNOS.includes(Number(errno));
+}
+
+function describeErrno(errno) {
+  const map = {
+    '-3': '文件或目录不存在', '-9': '文件或目录不存在', '-8': '目标已存在同名文件', '-7': '文件名非法或无权访问',
+    '-6': '身份验证失败或无权访问', '-33': '操作失败，请稍后重试', '2': '参数错误', '12': '操作过于频繁，请稍后重试',
+    '111': '有其他任务正在执行，请稍后重试', '20003': '应用接口触发限流，请稍后重试', '20012': '访问次数超限，触发限流',
+    '20013': '应用无接口权限', '20020': '路径不在授权访问范围内', '20022': '路径参数格式不正确',
+    '31034': '操作过于频繁（命中接口频控），请稍后重试', '31062': '文件名无效',
+    '-1001': '异步任务仍在后台执行，结果暂未确认（请稍后刷新网盘查看，不要重复提交）',
+  };
+  return map[String(errno)] || `百度接口返回错误 ${errno}`;
+}
+
+function sourcePathOf(item) {
+  return typeof item === 'string' ? item : item && item.path;
+}
+
+/** 把 filemanager 返回的 info 按原路径对齐到请求列表顺序；无 path 字段时退回下标对齐。 */
+function alignInfo(filelist, rawInfo) {
+  const arr = Array.isArray(rawInfo) ? rawInfo : [];
+  const usePath = arr.length > 0 && arr.every((r) => r && typeof r.path === 'string');
+  if (!usePath) return filelist.map((item, i) => arr[i] || { errno: -1, path: sourcePathOf(item) });
+  const queues = new Map();
+  for (const r of arr) {
+    const q = queues.get(r.path) || [];
+    q.push(r);
+    queues.set(r.path, q);
+  }
+  return filelist.map((item) => {
+    const p = sourcePathOf(item);
+    const q = queues.get(p);
+    return (q && q.length ? q.shift() : null) || { errno: -1, path: p };
+  });
+}
 
 /** 百度官方 category 编码 → 中文类别 */
 const CATEGORY_NAMES = { 1: '视频', 2: '音频', 3: '图片', 4: '文档', 5: '应用', 6: '其他', 7: '种子' };
@@ -80,7 +124,7 @@ class BaiduClient {
 
   /** 根据接口返回调整限速间隔 */
   noteResult(errno) {
-    if (errno && [12, -33, 20012].includes(errno)) {
+    if (errno && TRANSIENT_ERRNOS.includes(Number(errno))) {
       this.gap = Math.min(this.maxGap, this.gap * 2);
       this.okStreak = 0;
       if (this.onRateLimit) this.onRateLimit(errno);
@@ -93,7 +137,7 @@ class BaiduClient {
     }
   }
 
-  async _request(path, { method = 'GET', query = {}, form } = {}) {
+  async _request(path, { method = 'GET', query = {}, form, allowPartialInfo = false } = {}) {
     await this._throttle();
     const url = new URL(BASE + path);
     for (const [k, v] of Object.entries(query)) {
@@ -113,20 +157,28 @@ class BaiduClient {
     } catch {
       throw new BaiduApiError(`百度接口返回了非 JSON 内容（HTTP ${res.status}）`, res.status, { text: text.slice(0, 200) });
     }
-    if (json.errno !== 0) {
-      this.noteResult(json.errno);
-      throw new BaiduApiError(`百度接口错误 ${json.errno}${json.show_msg ? '：' + json.show_msg : ''}`, json.errno, json);
+    const code = typeof json.errno === 'number' ? json.errno : typeof json.error_code === 'number' ? json.error_code : res.status === 200 ? (json.errno === undefined ? 0 : Number(json.errno)) : res.status;
+    if (code !== 0) {
+      // 实测：filemanager 部分子项失败时顶层会返回 errno=12 且带 newno 与逐项 info，
+      // 不能当成“限流 12”整批丢弃，应交给上层按 info[i].errno 逐项处理。
+      if (allowPartialInfo && Array.isArray(json.info) && json.info.length) {
+        this.noteResult(0);
+        return json;
+      }
+      this.noteResult(code);
+      const detail = json.show_msg || json.errmsg || json.error_msg || '';
+      throw new BaiduApiError(`百度接口错误 ${code}${detail ? '：' + detail : ''}`, code, json);
     }
     this.noteResult(0);
     return json;
   }
 
-  /** 调用接口；若令牌失效则刷新后重试一次 */
+  /** 调用接口；若令牌失效则刷新后重试一次（111 为任务冲突，不在此列） */
   async _call(path, opts) {
     try {
       return await this._request(path, opts);
     } catch (e) {
-      if (e instanceof BaiduApiError && [110, 111, -6, 20040].includes(e.errno) && this.onTokenExpired) {
+      if (e instanceof BaiduApiError && TOKEN_ERRNOS.includes(e.errno) && this.onTokenExpired) {
         await this.onTokenExpired(this);
         return this._request(path, opts);
       }
@@ -183,36 +235,69 @@ class BaiduClient {
    * 文件管理：copy / move / rename / delete
    * @param {'copy'|'move'|'rename'|'delete'} opera
    * @param {Array} filelist  move/copy: [{path,dest,newname?}] rename: [{path,newname}] delete: [path]
+   * 返回的 info 始终按 filelist 顺序对齐为 [{ errno, path }]，供上层直接逐项判定。
    */
-  async filemanager(opera, filelist, { ondup = 'fail' } = {}) {
-    const form = { async: 1, filelist: JSON.stringify(filelist) };
+  async filemanager(opera, filelist, { ondup = 'fail', asyncMode = 1 } = {}) {
+    // 官方定义：async 0 同步、1 自适应、2 强制异步；最终以响应是否带 taskid 为准。
+    const form = { async: String(asyncMode), filelist: JSON.stringify(filelist) };
     if (opera !== 'delete') form.ondup = ondup;
     const json = await this._call('/rest/2.0/xpan/file', {
       method: 'POST',
       query: { method: 'filemanager', access_token: this.accessToken, opera },
       form,
+      allowPartialInfo: true,
     });
-    let info = Array.isArray(json.info) ? json.info : [];
-    // 异步任务：轮询 taskquery 直到拿到结果
-    if (json.taskid) info = (await this._waitTask(json.taskid)) || info;
-    return { info, taskid: json.taskid || null, raw: json };
+    if (json.taskid) {
+      const info = await this._waitTask(json.taskid, filelist);
+      return { info, taskid: json.taskid, raw: json };
+    }
+    return { info: alignInfo(filelist, json.info), taskid: null, raw: json };
   }
 
-  async _waitTask(taskid) {
-    for (let i = 0; i < 60; i++) {
-      await sleep(1500);
+  /**
+   * 查询 filemanager 异步任务。实测（2026-12-28）：
+   *  - /rest/2.0/xpan/file?method=taskquery 恒返回 HTTP 500 error_code=31296；
+   *  - 正确地址为 /share/taskquery（支持 OAuth access_token），返回 { errno:0, status, task_errno, list }；
+   *  - status='success' 时 list 为完成明细（from/to）；status='failed' 且 list 非空时 list 只列失败项（from + error_code），
+   *    不在 list 中的请求项实际已成功（已实测验证）。
+   */
+  async _waitTask(taskid, filelist) {
+    const unconfirmed = () => filelist.map((it) => ({ errno: TASK_UNCONFIRMED_ERRNO, path: sourcePathOf(it) }));
+    for (let i = 0; i < 90; i++) {
+      const delay = this.taskPollMs != null ? this.taskPollMs : i < 5 ? 1000 : i < 20 ? 2000 : 3000;
+      await sleep(delay);
+      let json;
       try {
-        const json = await this._request('/rest/2.0/xpan/file', {
-          query: { method: 'taskquery', access_token: this.accessToken, taskid },
+        json = await this._call('/share/taskquery', {
+          query: { taskid, clienttype: 0, web: 1, access_token: this.accessToken },
         });
-        const info = json.info || (json.task && json.task.info);
-        if (Array.isArray(info) && info.length) return info;
-        if (json.task && json.task.status === 'failed') return [];
-      } catch {
-        return null; // 查询接口异常时不再阻塞，交由上层提示“已提交”
+      } catch (e) {
+        // 频控、令牌刷新失败外的瞬时抖动、网络超时都不放弃轮询，继续下一轮查询。
+        if (!(e instanceof BaiduApiError) || isRetryableErrno(e.errno) || e.errno === 31296) continue;
+        return unconfirmed();
       }
+      const status = json.status || '';
+      const list = Array.isArray(json.list) ? json.list : [];
+      if (status === 'success') {
+        const byFrom = new Map(list.map((e) => [e.from, Number(e.error_code ?? e.errno ?? 0) || 0]));
+        return filelist.map((it) => { const p = sourcePathOf(it); return { errno: byFrom.get(p) ?? 0, path: p }; });
+      }
+      if (status === 'failed') {
+        if (!list.length) {
+          const taskErrno = Number(json.task_errno) || -1;
+          if (isRetryableErrno(taskErrno)) throw new BaiduApiError(json.show_msg || json.errmsg || describeErrno(taskErrno), taskErrno, json);
+          return filelist.map((it) => ({ errno: taskErrno, path: sourcePathOf(it) }));
+        }
+        const failMap = new Map();
+        for (const e of list) {
+          const ec = Number(e.error_code ?? e.errno ?? 0);
+          if (ec) failMap.set(e.from, ec);
+        }
+        return filelist.map((it) => { const p = sourcePathOf(it); return { errno: failMap.get(p) ?? 0, path: p }; });
+      }
+      // running / pending / 空状态：继续轮询
     }
-    return null;
+    return unconfirmed();
   }
 
   /** 创建文件夹。rtype: 0 冲突失败 / 1 冲突自动改名 */
@@ -224,26 +309,26 @@ class BaiduClient {
     });
   }
 
-  /** 确保目录链存在（逐级创建），返回缺失并新建的目录列表 */
+  /**
+   * 确保目录存在，返回新建的目录列表。
+   * 实测（2026-12-28）：百度 create(isdir=1) 原生支持一次创建多级目录；
+   * 而对已存在的受保护根目录 /apps 调用 mkdir 会返回 errno=102（不是 -8），
+   * 因此绝不能从 /apps 开始逐级 mkdir，直接创建完整目标路径即可。
+   */
   async ensureDir(path, { onCreated } = {}) {
+    const clean = path.replace(/\/+$/, '') || '/';
+    if (clean === '/') return [];
     const created = [];
-    const parts = path.split('/').filter(Boolean);
-    let cur = '';
-    for (const p of parts) {
-      cur += '/' + p;
-      // 频控等瞬时错误退避重试：避免建目录时一次限流就中止整个整理任务。
-      let settled = false;
-      for (let attempt = 0; attempt <= 3 && !settled; attempt++) {
-        try {
-          await this.mkdir(cur, 0);
-          created.push(cur);
-          onCreated && onCreated(cur);
-          settled = true;
-        } catch (e) {
-          if (e.errno === -8) { settled = true; break; } // 已存在
-          if (TRANSIENT_ERRNOS.includes(e.errno) && attempt < 3) { await sleep(1500 * (attempt + 1)); continue; }
-          throw e;
-        }
+    for (let attempt = 0; attempt <= 3; attempt++) {
+      try {
+        await this.mkdir(clean, 0);
+        created.push(clean);
+        onCreated && onCreated(clean);
+        return created;
+      } catch (e) {
+        if (e.errno === -8 || e.errno === 31061) return created; // 目录已存在
+        if (isRetryableErrno(e.errno) && attempt < 3) { await sleep(1500 * (attempt + 1)); continue; }
+        throw e;
       }
     }
     return created;
@@ -267,4 +352,8 @@ function normalizeEntry(raw) {
   };
 }
 
-module.exports = { BaiduClient, BaiduApiError, classify, extOf, CATEGORY_NAMES };
+module.exports = {
+  BaiduClient, BaiduApiError, classify, extOf, CATEGORY_NAMES,
+  TRANSIENT_ERRNOS, isRetryableErrno, describeErrno, alignInfo, sourcePathOf,
+  TASK_UNCONFIRMED_ERRNO,
+};

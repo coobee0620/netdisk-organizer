@@ -321,7 +321,7 @@ async function runPlan(ops, { allowTopLevel = false, title = '执行整理' } = 
         h('span', { class: 'result-pill ok' }, icon('check-circle', 13), `成功 ${r.ok}`),
         r.failed ? h('span', { class: 'result-pill bad' }, icon('x-circle', 13), `失败 ${r.failed}`) : null),
     );
-    const fails = r.results.filter((x) => !x.ok || x.message);
+    const fails = r.results.filter((x) => !x.ok);
     if (fails.length) {
       const reasons = new Map();
       for (const x of fails) { const reason = x.message || '操作失败'; reasons.set(reason, (reasons.get(reason) || 0) + 1); }

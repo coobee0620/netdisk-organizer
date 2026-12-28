@@ -7,7 +7,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { classify, BaiduApiError } = require('./baidu');
+const { classify, BaiduApiError, isRetryableErrno, describeErrno } = require('./baidu');
 const { LlmClient, LlmError, SYSTEM_PROMPT } = require('./llm');
 const {
   WORKSPACE_ROOT, LIBRARY_ROOT, QUARANTINE_ROOT, TOP_CATEGORIES, TEMPLATES,
@@ -16,7 +16,6 @@ const {
 
 const CONCURRENCY = 8;
 const BATCH = 50;
-const TRANSIENT_ERRNOS = [12, -33, 20012];
 const GENERIC_PARENTS = new Set(['新建文件夹', '未命名', '未整理', 'pdf', '文档', '下载', '备份', 'temp', 'tmp', '文件夹', '资料', '其他', '杂项', 'images', 'docs', 'download']);
 const GENERIC_FILE_STEM = /^(新建|未命名|未整理|副本|copy|document|doc|file|scan|img|image|video|audio)[-_ ]?\d*$/i;
 
@@ -69,10 +68,7 @@ function globToRegExp(pattern) {
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
-function describeErrno(errno) {
-  const map = { '-9': '文件或目录不存在', '-8': '目标已存在同名文件', '-7': '文件名非法或无权访问', '-3': '不能移动到自身内部', '111': '有其他任务正在执行', '12': '操作过于频繁', '-33': '操作失败，请稍后重试' };
-  return map[String(errno)] || `百度接口错误 ${errno}`;
-}
+
 
 class AutomationEngine {
   constructor({ getClient, getLlmConfig, getSnapshot, onWorkspaceChanged, isScanRunning, getAuthorizedPaths, dataDir }) {
@@ -582,7 +578,7 @@ class AutomationEngine {
               break;
             } catch (e) {
               attempt++;
-              if (e instanceof BaiduApiError && TRANSIENT_ERRNOS.includes(e.errno) && attempt <= 3) {
+              if (e instanceof BaiduApiError && isRetryableErrno(e.errno) && attempt <= 3) {
                 await sleep(1500 * attempt);
                 continue;
               }
@@ -640,37 +636,55 @@ class AutomationEngine {
     for (let i = 0; i < items.length; i += BATCH) {
       this._checkControl();
       const batch = items.slice(i, i + BATCH);
-      let result = null;
-      let batchError = null;
-      for (let attempt = 0; attempt <= 3; attempt++) {
-        try {
-          result = await client.filemanager(opera, batch.map((x) => x.payload));
-          batchError = null;
-          break;
-        } catch (e) {
-          batchError = e;
-          // 只重试接口明确返回的频控错误；网络超时等状态不确定的情况不重试，避免重复写入。
-          if (e instanceof BaiduApiError && TRANSIENT_ERRNOS.includes(e.errno) && attempt < 3) {
-            await sleep(1500 * (attempt + 1));
-            continue;
+      const pathOf = (x) => x.path || (x.payload && x.payload.path);
+      // 调用一批并做整批退避重试；网络超时等非明确限流错误不重试，避免重复写入。
+      const runChunk = async (chunk) => {
+        let result = null;
+        let batchError = null;
+        for (let attempt = 0; attempt <= 3; attempt++) {
+          try {
+            result = await client.filemanager(opera, chunk.map((x) => x.payload));
+            batchError = null;
+            break;
+          } catch (e) {
+            batchError = e;
+            if (e instanceof BaiduApiError && isRetryableErrno(e.errno) && attempt < 3) {
+              await sleep(1500 * (attempt + 1));
+              continue;
+            }
+            break;
           }
-          break;
         }
+        return { result, batchError };
+      };
+      const outcomes = new Array(batch.length).fill(null);
+      const applyRes = (idxList, res, err) => {
+        const info = res && Array.isArray(res.info) ? res.info : [];
+        for (let k = 0; k < idxList.length; k++) {
+          const r = info[k];
+          if (err) outcomes[idxList[k]] = { ok: false, message: err.message };
+          else if (!r) outcomes[idxList[k]] = { ok: false, message: '结果未确认' };
+          else if (r.errno !== 0) outcomes[idxList[k]] = { ok: false, errno: r.errno, message: describeErrno(r.errno) };
+          else outcomes[idxList[k]] = { ok: true };
+        }
+      };
+      const allIdx = batch.map((_, j) => j);
+      const first = await runChunk(batch);
+      applyRes(allIdx, first.result, first.batchError);
+      // 单项级频控/任务冲突（info[j].errno）只重试失败子集，避免误报并减少对成功项的重复请求。
+      let pending = allIdx.filter((j) => !outcomes[j].ok && isRetryableErrno(outcomes[j].errno));
+      for (let round = 1; round <= 3 && pending.length; round++) {
+        await sleep(1500 * round);
+        const retryItems = pending.map((j) => batch[j]);
+        const r2 = await runChunk(retryItems);
+        applyRes(pending, r2.result, r2.batchError);
+        pending = pending.filter((j) => !outcomes[j].ok && isRetryableErrno(outcomes[j].errno));
       }
-      // 整批请求失败：记录该批失败，继续下一批，不中止整个大任务。
-      if (batchError) {
-        failCount += batch.length;
-        this._recordFailures(batch.map((x) => ({ path: x.path || (x.payload && x.payload.path), message: batchError.message })));
-        continue;
-      }
-      const info = Array.isArray(result && result.info) ? result.info : [];
       const succeeded = [];
       const failedItems = [];
       for (let j = 0; j < batch.length; j++) {
-        const r = info[j];
-        if (!r) failedItems.push({ path: batch[j].path || (batch[j].payload && batch[j].payload.path), message: '结果缺失' });
-        else if (r.errno !== 0) failedItems.push({ path: batch[j].path || (batch[j].payload && batch[j].payload.path), message: describeErrno(r.errno) });
-        else { batch[j].after && batch[j].after(); succeeded.push(batch[j]); }
+        if (outcomes[j] && outcomes[j].ok) { batch[j].after && batch[j].after(); succeeded.push(batch[j]); }
+        else failedItems.push({ path: pathOf(batch[j]), message: (outcomes[j] && outcomes[j].message) || '结果缺失' });
       }
       okCount += succeeded.length;
       failCount += failedItems.length;
@@ -818,10 +832,15 @@ class AutomationEngine {
         let moved = false;
         for (let attempt = 0; attempt <= 3 && !moved; attempt++) {
           try {
-            await client.filemanager('move', [{ path: f.quarantine, dest, newname: baseName(original) }]);
+            const res = await client.filemanager('move', [{ path: f.quarantine, dest, newname: baseName(original) }]);
+            const itemRes = res && Array.isArray(res.info) ? res.info[0] : null;
+            if (itemRes && Number(itemRes.errno || 0) !== 0) {
+              if (isRetryableErrno(itemRes.errno) && attempt < 3) { await sleep(1500 * (attempt + 1)); continue; }
+              throw new Error(describeErrno(itemRes.errno));
+            }
             moved = true;
           } catch (e) {
-            if (e instanceof BaiduApiError && TRANSIENT_ERRNOS.includes(e.errno) && attempt < 3) { await sleep(1500 * (attempt + 1)); continue; }
+            if (e instanceof BaiduApiError && isRetryableErrno(e.errno) && attempt < 3) { await sleep(1500 * (attempt + 1)); continue; }
             throw e;
           }
         }

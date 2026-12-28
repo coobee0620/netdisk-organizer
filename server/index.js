@@ -10,7 +10,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const { spawn } = require('node:child_process');
-const { BaiduClient, BaiduApiError, classify, extOf } = require('./baidu');
+const { BaiduClient, BaiduApiError, classify, extOf, TRANSIENT_ERRNOS, isRetryableErrno, describeErrno } = require('./baidu');
 const { MockClient } = require('./mock');
 const auth = require('./auth');
 const { AutomationEngine } = require('./automation');
@@ -127,7 +127,6 @@ function resetSnapshot() {
 }
 
 const PROGRESS_FILE = SNAPSHOT_FILE + '.progress';
-const TRANSIENT_ERRNOS = [12, -33, 20012];
 
 function readProgress(root) {
   try {
@@ -456,7 +455,14 @@ function childrenOf(dir, opts = {}) {
 }
 
 /** 将执行过的操作同步到快照，免于立即重扫 */
-function applyToSnapshot(op) {
+let snapshotDirty = false;
+function flushSnapshot() {
+  if (!snapshotDirty) return;
+  snapshotDirty = false;
+  saveSnapshot();
+}
+
+function applyToSnapshot(op, save = true) {
   if (!snapshot) return;
   invalidateAnalysis();
   const renamePath = (oldP, newP) => {
@@ -483,7 +489,7 @@ function applyToSnapshot(op) {
     snapshot.files = snapshot.files.filter((e) => !(e.path === op.path || e.path.startsWith(op.path + '/')));
     snapshot.dirs = snapshot.dirs.filter((e) => !(e.path === op.path || e.path.startsWith(op.path + '/')));
   }
-  saveSnapshot();
+  if (save) saveSnapshot(); else snapshotDirty = true;
 }
 
 // ---------------------------------------------------------------------------
@@ -503,84 +509,117 @@ async function execute(ops, { allowTopLevel = false, title = '整理', record = 
   const token = auth.store.getToken();
   const allowed = token && Array.isArray(token.authorizedPaths) ? token.authorizedPaths : null;
   const results = [];
-  let ok = 0;
-  let failed = 0;
+  const batchRetryable = (e) => (e instanceof BaiduApiError && isRetryableErrno(e.errno)) || !(e instanceof BaiduApiError);
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  // 先建目录，再按顺序执行其余操作
-  const ordered = [...ops.filter((o) => o.type === 'mkdir'), ...ops.filter((o) => o.type !== 'mkdir')];
-  let i = 0;
-  while (i < ordered.length) {
-    const op = ordered[i];
-    try {
-      if (op.type === 'mkdir') {
-        const p = validatePath(op.path);
-        checkScope(p, allowed, client);
-        await client.ensureDir(p);
-        applyToSnapshot({ ...op, path: p });
-        results.push({ op, ok: true });
-        ok++;
-      } else if (op.type === 'move' || op.type === 'rename' || op.type === 'delete') {
-        // 把连续同类操作合并成一批
-        const batch = [];
-        while (i < ordered.length && ordered[i].type === op.type && batch.length < BATCH) batch.push(ordered[i++]);
-        const payload = [];
-        const batchOps = [];
-        for (const o of batch) {
-          try {
-            payload.push(buildPayload(o, allowed, client, allowTopLevel));
-            batchOps.push(o);
-          } catch (e) {
-            failed++;
-            results.push({ op: o, ok: false, message: e.message });
-          }
-        }
-        if (!payload.length) continue;
-        // 批量调用带退避重试：限流(12/-33/20012)、异步任务冲突(111)、网络抖动等瞬时错误重试，
-        // 避免整批操作被静默丢弃（此前一次抛错会丢掉整批约 50 项，表现为“整理中断”）。
-        const retryable = (e) => (e instanceof BaiduApiError && (TRANSIENT_ERRNOS.includes(e.errno) || e.errno === 111)) || !(e instanceof BaiduApiError);
-        let settled = false;
-        for (let attempt = 0; attempt <= 4 && !settled; attempt++) {
-          try {
-            const { info, taskid } = await client.filemanager(op.type, payload);
-            payload.forEach((item, idx) => {
-              const o = batchOps[idx];
-              const r = info[idx];
-              const errno = r ? r.errno : taskid ? 0 : -1;
-              const good = errno === 0;
-              if (good) {
-                applyToSnapshot(o);
-                ok++;
-              } else failed++;
-              results.push({ op: o, ok: good, errno, message: good ? (taskid && !r ? '已提交异步任务' : '') : describeErrno(errno) });
-            });
-            settled = true;
-          } catch (e) {
-            if (retryable(e) && attempt < 4) {
-              await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
-              continue;
-            }
-            // 重试耗尽或不可重试：整批逐项标记失败，绝不丢弃任何操作。
-            for (const o of batchOps) { failed++; results.push({ op: o, ok: false, errno: e.errno, message: e.message }); }
-            settled = true;
-          }
-        }
-        continue;
-      } else {
-        throw new Error(`未知操作类型：${op.type}`);
+  /** 整批请求：遇到频控/任务冲突/网络抖动时退避重试，绝不静默丢弃。 */
+  async function requestBatch(opType, payload) {
+    for (let attempt = 0; attempt <= 4; attempt++) {
+      try {
+        return await client.filemanager(opType, payload);
+      } catch (e) {
+        if (batchRetryable(e) && attempt < 4) { await sleep(1500 * (attempt + 1)); continue; }
+        return { error: e };
       }
-    } catch (e) {
-      failed++;
-      results.push({ op, ok: false, message: e.message });
     }
-    i++;
+    return { error: new Error('批量请求未返回结果') };
   }
+
+  function fillSlots(slots, batchOps, indices, res, infoByPos) {
+    for (let k = 0; k < indices.length; k++) {
+      const sIdx = indices[k];
+      const opObj = batchOps[sIdx];
+      const r = infoByPos ? infoByPos[k] : null;
+      const errno = r ? Number(r.errno || 0) : res.error ? res.error.errno : -1;
+      if (res.error) {
+        slots[sIdx] = { op: opObj, ok: false, errno: res.error.errno, message: res.error.message };
+      } else if (r && errno === 0) {
+        slots[sIdx] = { op: opObj, ok: true, errno: 0, message: '' };
+      } else {
+        slots[sIdx] = { op: opObj, ok: false, errno: r ? errno : -1001, message: r ? describeErrno(errno) : describeErrno(-1001) };
+      }
+    }
+  }
+
+  try {
+    // 先建目录，再按顺序执行其余操作
+    const ordered = [...ops.filter((o) => o.type === 'mkdir'), ...ops.filter((o) => o.type !== 'mkdir')];
+    let i = 0;
+    while (i < ordered.length) {
+      const op = ordered[i];
+      try {
+        if (op.type === 'mkdir') {
+          const p = validatePath(op.path);
+          checkScope(p, allowed, client);
+          await client.ensureDir(p);
+          results.push({ op, ok: true });
+        } else if (op.type === 'move' || op.type === 'rename' || op.type === 'delete') {
+          // 把连续同类操作合并成一批
+          const batch = [];
+          while (i < ordered.length && ordered[i].type === op.type && batch.length < BATCH) batch.push(ordered[i++]);
+          const slots = new Array(batch.length).fill(null);
+          const payload = [];
+          const validIdx = [];
+          for (let j = 0; j < batch.length; j++) {
+            try { payload.push(buildPayload(batch[j], allowed, client, allowTopLevel)); validIdx.push(j); }
+            catch (e) { slots[j] = { op: batch[j], ok: false, message: e.message }; }
+          }
+          if (validIdx.length) {
+            const payloadsBySlot = new Map(validIdx.map((s, k) => [s, payload[k]]));
+            const res = await requestBatch(op.type, payload);
+            fillSlots(slots, batch, validIdx, res, res.info);
+            // 单项级瞬时错误（info[i].errno 为 31034/12/111 等）：只重试仍失败的子集，不重复已成功项。
+            let pending = validIdx.filter((s) => slots[s] && !slots[s].ok && isRetryableErrno(slots[s].errno));
+            for (let round = 1; round <= 3 && pending.length; round++) {
+              await sleep(1500 * round);
+              const pl = pending.map((s) => payloadsBySlot.get(s));
+              const r2 = await requestBatch(op.type, pl);
+              fillSlots(slots, batch, pending, r2, r2.info);
+              pending = pending.filter((s) => slots[s] && !slots[s].ok && isRetryableErrno(slots[s].errno));
+            }
+          }
+          for (let j = 0; j < batch.length; j++) results.push(slots[j] || { op: batch[j], ok: false, message: '未执行' });
+          continue;
+        } else {
+          throw new Error(`未知操作类型：${op.type}`);
+        }
+      } catch (e) {
+        results.push({ op, ok: false, message: e.message });
+      }
+      i++;
+    }
+  } finally {
+    // 统一在结束时批量更新快照并只落盘一次（避免每条操作重写数百 MB 快照导致后端长时间卡死）。
+    for (const r of results) if (r.ok) applyToSnapshot(r.op, false);
+    flushSnapshot();
+  }
+
+  const ok = results.filter((r) => r.ok).length;
+  const failed = results.length - ok;
   let batchId = null;
   if (record) {
     const succeeded = results.filter((r) => r.ok).map((r) => r.op);
     const batch = journal.record({ title, ops: succeeded, mock: !!client.isMock });
     batchId = batch ? batch.id : null;
   }
+  writeExecuteLog(title, !!client.isMock, ok, failed, results);
   return { ok, failed, results, mock: !!client.isMock, batchId };
+}
+
+/** 把手动执行（去重/批量删除/移动等）的失败明细持久化到日志，便于事后核查真实失败原因。 */
+function writeExecuteLog(title, mock, ok, failed, results) {
+  try {
+    const dir = path.join(auth.DATA_DIR, 'logs');
+    fs.mkdirSync(dir, { recursive: true });
+    const fails = results.filter((r) => !r.ok);
+    const rec = {
+      ts: new Date().toISOString(), title, mock, ok, failed,
+      failures: fails.slice(0, 2000).map((r) => ({ type: r.op && r.op.type, path: r.op && r.op.path, errno: r.errno, message: r.message })),
+      failuresTruncated: fails.length > 2000,
+    };
+    const file = path.join(dir, `execute-${new Date().toISOString().slice(0, 10)}.jsonl`);
+    fs.appendFileSync(file, JSON.stringify(rec) + '\n');
+  } catch {}
 }
 
 /** 由一批已执行操作构造反向操作（移动/改名可逆；删除走回收站，不在此还原）。 */
@@ -648,10 +687,7 @@ function checkDeleteAllowed(p) {
   if (p === '/') throw new Error('不能删除根目录');
 }
 
-function describeErrno(errno) {
-  const map = { '-9': '文件或目录不存在', '-8': '目标已存在同名文件', '-7': '文件名非法或无权访问', '-3': '不能移动到自身内部', '111': '有其他任务正在执行，请稍后重试', '12': '操作过于频繁，请稍后重试', '-33': '操作失败，请稍后重试' };
-  return map[String(errno)] || `百度接口返回错误 ${errno}`;
-}
+
 
 // ---------------------------------------------------------------------------
 // HTTP 路由
@@ -930,7 +966,7 @@ async function handleApi(req, res, url) {
     if (p === '/api/logs/export' && method === 'GET') {
       const logDir = path.join(auth.DATA_DIR, 'logs');
       let names = [];
-      try { names = fs.readdirSync(logDir).filter((n) => /^automation-.*\.jsonl$/.test(n)).sort().reverse(); } catch {}
+      try { names = fs.readdirSync(logDir).filter((n) => /^(automation|execute)-.*\.jsonl$/.test(n)).sort().reverse(); } catch {}
       const chunks = []; let budget = 4 * 1024 * 1024; const used = [];
       for (const n of names) {
         if (budget <= 0) break;
