@@ -339,6 +339,7 @@ function showView(name, force = false) {
   $('#view-title').textContent = VIEW_TITLES[name] || '';
   const root = $('#view');
   root.scrollTop = 0;
+  root.classList.remove('view-fill');
   // 每次渲染用新的容器：页面函数里有 await，旧的渲染流程结束后会写入已被移除的容器，不会污染当前页面
   const view = h('div', { class: 'view-inner' });
   root.replaceChildren(view);

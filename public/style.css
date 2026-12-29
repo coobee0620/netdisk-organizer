@@ -326,6 +326,18 @@ table.plain tr.keep:hover td { background: var(--green-soft); }
   display: flex; align-items: center; gap: 10px;
 }
 
+/* 去重页专用满高弹性布局：底部操作栏始终完整贴在可视区底部，列表内部滚动，杜绝 calc(100vh-固定值) 估算偏差遮挡 */
+.view.view-fill { overflow: hidden; display: flex; flex-direction: column; }
+.view.view-fill > .view-inner { flex: 1; min-height: 0; width: 100%; }
+.organize-root { flex: 1; min-height: 0; width: 100%; }
+.organize-root > .goal-tabs { flex: none; }
+.organize-host { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.dedupe-intro { flex: none; margin-bottom: 14px !important; padding-bottom: 14px !important; }
+.dedupe-panel { flex: 1; min-height: 0; display: flex; flex-direction: column; margin: 0 !important; padding: 0 !important; border-bottom: 0 !important; }
+.dedupe-panel > .row { flex: none; }
+.dedupe-body { flex: 1; min-height: 0; overflow: auto; }
+.dedupe-panel > .sticky-actions { flex: none; margin: 0; padding: 10px 0 0; background: #fff; }
+
 /* ---------- 弹窗 ---------- */
 .modal-bg {
   position: fixed; inset: 0; z-index: 100;

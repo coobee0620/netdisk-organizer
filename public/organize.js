@@ -8,11 +8,11 @@ const DEFAULT_RULES = [
 
 VIEWS.organize = async (view) => {
   if (!S.status || !S.status.snapshot) return noSnapshot(view);
-  const root = h('div', { class: 'view-inner' });
+  const root = h('div', { class: 'view-inner organize-root' });
   view.append(root);
   const goals = [['dedupe', '去重'], ['categorize', '归类'], ['rename', '重命名'], ['ai', '方案整理']];
   const tabBar = h('div', { class: 'goal-tabs' });
-  const host = h('div');
+  const host = h('div', { class: 'organize-host' });
   root.append(tabBar, host);
 
   function renderTabs() {
@@ -20,6 +20,8 @@ VIEWS.organize = async (view) => {
       h('button', { class: 'goal-tab' + (S.organizeGoal === key ? ' active' : ''), onClick: () => { S.organizeGoal = key; renderTabs(); renderGoal(); } }, label)));
   }
   function renderGoal() {
+    // 仅去重页使用满高弹性布局（列表内滚、底部操作栏常驻可见）；其他目标保持常规页面滚动
+    if (view.parentElement) view.parentElement.classList.toggle('view-fill', S.organizeGoal === 'dedupe');
     host.replaceChildren();
     if (S.organizeGoal === 'dedupe') renderDedupe(host);
     else if (S.organizeGoal === 'categorize') renderCategorize(host);
@@ -85,7 +87,7 @@ async function renderDedupe(host) {
     if (d) { dupProtected = [...new Set([...dupProtected, d])]; pruneProtected(); renderProtChips(); render(); }
   } }, icon('shield', 13), '保护目录');
 
-  const body = h('div', { class: 'scroll', style: 'max-height:calc(100vh - 390px)' });
+  const body = h('div', { class: 'scroll dedupe-body' });
   const summary = h('span', { class: 'muted small' });
   const riskWarn = h('span', { class: 'small risk-warn', style: 'color:var(--orange,#d97706)' });
   const execBtn = h('button', { class: 'btn danger', disabled: true }, icon('trash', 13), '删除所选');
@@ -113,10 +115,10 @@ async function renderDedupe(host) {
   const defaultSelBtn = h('button', { class: 'btn small ghost', text: '恢复默认勾选', onClick: () => { applyDefaults(); update(); } });
 
   host.append(
-    h('div', { class: 'panel' }, h('h2', { text: '去重与清理' }),
+    h('div', { class: 'panel dedupe-intro' }, h('h2', { text: '去重与清理' }),
       h('p', { class: 'desc', text: '内容重复按哈希判定；同名文件内容可能不同，请核对后再删。删除后可在网盘回收站恢复。' }),
       a.duplicatesTruncated ? h('p', { class: 'desc', text: '重复较多，分批显示；处理后再进入本页继续。未显示的文件不会被选中或删除。' }) : null),
-    h('div', { class: 'panel' },
+    h('div', { class: 'panel dedupe-panel' },
       h('div', { class: 'row wrap', style: 'margin-bottom:10px' }, tabs, h('span', { class: 'spacer' }), summary),
       h('div', { class: 'row wrap', style: 'margin-bottom:10px' }, h('label', { class: 'check small' }, '保留策略', keepSel), defaultSelBtn, addProtBtn, protChips),
       h('div', { class: 'row wrap selection-bar', style: 'margin-bottom:10px' },
