@@ -486,3 +486,24 @@ table.plain tr.keep:hover td { background: var(--green-soft); }
 .advanced-body .panel { box-shadow: none; border: 0.5px solid var(--line-soft); }
 
 ::-webkit-scrollbar-corner { background: transparent; }
+
+/* ---------- 任务队列与后台任务 ---------- */
+.nav-badge {
+  margin-left: auto; min-width: 18px; height: 18px; padding: 0 5px;
+  border-radius: 9px; background: var(--accent); color: #fff;
+  font-size: 11px; line-height: 18px; font-weight: 600; text-align: center;
+}
+#nav button.active .nav-badge { background: var(--accent); }
+.status-chip.info { background: var(--accent-soft); color: #0a62c9; }
+.status-chip.info::before { background: var(--accent); }
+.task-dock {
+  position: fixed; right: 20px; bottom: 20px; width: 360px; max-width: calc(100vw - 40px);
+  z-index: 50; background: rgba(255,255,255,.97); backdrop-filter: blur(24px);
+  border-radius: 12px; box-shadow: var(--shadow-pop), 0 0 0 0.5px rgba(0,0,0,.08);
+  padding: 12px 14px; display: flex; align-items: center; gap: 10px;
+}
+.task-row {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  padding: 12px 0; border-top: 0.5px solid var(--line);
+}
+.task-row:first-child { border-top: 0; padding-top: 4px; }

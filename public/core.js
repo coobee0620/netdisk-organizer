@@ -15,7 +15,7 @@ const S = {
   autoTimer: null,
 };
 
-const VIEW_TITLES = { home: '首页', organize: '整理', files: '文件', settings: '设置' };
+const VIEW_TITLES = { home: '首页', organize: '整理', tasks: '任务队列', files: '文件', settings: '设置' };
 const VIEWS = {};
 
 // ---------- DOM 辅助 ----------
@@ -277,7 +277,6 @@ async function loadAnalysis(force = false, details = false, writableOnly = false
 
 // ---------- 执行整理计划 ----------
 async function runPlan(ops, { allowTopLevel = false, title = '执行整理' } = {}) {
-  if (S.planRunning) { toast('已有批量操作正在执行，请等待完成', 'info'); return null; }
   if (!ops.length) {
     toast('没有需要执行的操作');
     return null;
@@ -309,87 +308,28 @@ async function runPlan(ops, { allowTopLevel = false, title = '执行整理' } = 
   const ok = await confirmDialog(title,
     h('div', null,
       h('p', { style: 'margin:0 0 8px' }, `即将执行：${summary}。`),
-      h('p', { class: 'muted', style: 'margin:0' }, '这些操作会直接应用到网盘，建议先确认预览内容无误。'),
+      h('p', { class: 'muted', style: 'margin:0' }, '确认后加入任务队列按顺序执行；执行时可将窗口放到后台继续浏览其他页面。'),
       deletes.length ? h('p', { class: 'muted small', style: 'margin:8px 0 0' }, '删除的文件通常可以在百度网盘的回收站中找回，具体以网盘实际策略为准。') : null),
     { okText: '开始执行', danger: deletes.length > 0 });
   if (!ok) return null;
 
   S.planRunning = true;
-  const progText = h('p', { class: 'muted', style: 'margin:0 0 8px', text: `正在执行：0 / ${ops.length} 项` });
-  const progFill = h('div', { class: 'progress-inner', style: 'width:0%' });
-  const progWrap = h('div', { style: 'margin-bottom:14px' },
-    progText,
-    h('div', { class: 'progress-outer' }, progFill),
-    h('p', { class: 'muted small progress-tip', style: 'margin:6px 0 0' }, '操作期间请勿退出软件；移动和删除大量文件时百度后台可能需要一些时间。'));
-  const resultBox = h('div');
-  const list = h('div', null, progWrap, resultBox);
-  const m = modal({ title: '执行结果', body: list, closable: false });
-  const poll = setInterval(async () => {
-    try {
-      const st = await api('/api/status');
-      const mj = st && st.manualJob;
-      if (mj && mj.total) {
-        const pct = Math.min(100, (mj.done / mj.total) * 100);
-        progText.textContent = `正在执行：已处理 ${mj.done} / ${mj.total} 项`;
-        progFill.style.width = pct.toFixed(1) + '%';
-      } else {
-        progText.textContent = `正在执行批量请求，已耗时 ${Math.round((Date.now() - t0) / 1000)} 秒…`;
-      }
-    } catch {}
-  }, 1500);
-  const t0 = Date.now();
+  let taskId = null;
   try {
-    const r = await api('/api/execute', { method: 'POST', body: JSON.stringify({ ops, allowTopLevel: allow, title }) });
-    clearInterval(poll);
-    S.analysis = null;
-    progFill.style.width = '100%';
-    progText.textContent = `执行完成：共 ${r.results.length} 项`;
-    const tip = progWrap.querySelector('.progress-tip');
-    if (tip) tip.remove();
-    resultBox.replaceChildren(
-      h('div', { class: 'result' },
-        h('span', { class: 'result-pill ok' }, icon('check-circle', 13), `成功 ${r.ok}`),
-        r.failed ? h('span', { class: 'result-pill bad' }, icon('x-circle', 13), `失败 ${r.failed}`) : null),
-    );
-    const fails = r.results.filter((x) => !x.ok);
-    if (fails.length) {
-      const reasons = new Map();
-      for (const x of fails) { const reason = x.message || '操作失败'; reasons.set(reason, (reasons.get(reason) || 0) + 1); }
-      resultBox.append(
-        h('p', { class: 'muted small', style: 'margin:0 0 6px', text: '以下条目需要留意：' }),
-        h('div', { class: 'failure-summary' }, [...reasons.entries()].slice(0, 8).map(([reason, count]) => h('div', { class: 'failure-reason' }, h('b', { text: `${count} 项` }), h('span', { text: reason })))),
-        h('div', { class: 'failure-list' }, fails.slice(0, 200).map((x) => h('div', { class: 'failure-row' }, h('div', { class: 'mono', text: x.op.path }), h('div', { class: 'muted small', text: x.message || '操作失败' })))));
-      if (fails.length > 200) resultBox.append(h('p', { class: 'muted small', text: `还有 ${fails.length - 200} 项未显示（完整明细可在“设置 → 关于 → 导出日志”查看）` }));
-    } else {
-      resultBox.append(h('p', { style: 'margin:0' }, '全部操作已完成。'));
-    }
-    const closeBtn = h('button', { class: 'btn primary', text: '好' });
-    const footer = [];
-    if (r.batchId && r.ok > 0) {
-      const undoBtn = h('button', { class: 'btn', text: '撤销这次操作' });
-      undoBtn.addEventListener('click', async () => {
-        undoBtn.disabled = true;
-        const u = await undoBatch(r.batchId);
-        m.close();
-        if (u) { toast(`已撤销：成功 ${u.ok} 项${u.failed ? `，失败 ${u.failed} 项` : ''}`, u.failed ? 'error' : 'success'); await refreshStatus(); showView(S.view, true); }
-      });
-      footer.push(undoBtn);
-    }
-    footer.push(closeBtn);
-    m.el.append(h('footer', null, ...footer));
-    closeBtn.focus();
-    closeBtn.addEventListener('click', () => m.close());
-    await refreshStatus();
-    showView(S.view, true);
-    return r;
+    const r = await api('/api/tasks', { method: 'POST', body: JSON.stringify({ ops, allowTopLevel: allow, title }) });
+    taskId = r.taskId;
   } catch (e) {
-    clearInterval(poll);
-    m.close();
-    toast(e.message, 'error');
+    toast(e.message, 'error', 9000);
     return null;
   } finally {
     S.planRunning = false;
   }
+  S.analysis = null;
+  refreshStatus();
+  refreshTaskCenter({ notify: false });
+  openTaskModal(taskId);
+  // 任务已在后端队列执行；无论用户是否把窗口放到后台，都等它完成后把结果交回调用方（如刷新归类预览）
+  return waitForTaskResult(taskId);
 }
 
 // ---------- 导航 ----------
@@ -413,11 +353,14 @@ function noSnapshot(view) {
 }
 
 // ---------- 撤销与历史 ----------
-async function undoBatch(batchId) {
+async function undoBatch(batchId, { openWindow = true } = {}) {
   try {
-    const u = await api('/api/undo', { method: 'POST', body: JSON.stringify({ batchId }) });
+    const r = await api('/api/tasks', { method: 'POST', body: JSON.stringify({ type: 'undo', batchId }) });
     S.analysis = null;
-    return u;
+    refreshStatus();
+    refreshTaskCenter({ notify: false });
+    if (openWindow) openTaskModal(r.taskId);
+    return await waitForTaskResult(r.taskId);
   } catch (e) {
     toast(e.message, 'error');
     return null;

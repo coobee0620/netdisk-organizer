@@ -520,12 +520,13 @@ function validatePath(p) {
   return p.replace(/\/$/, '') || '/';
 }
 
-async function execute(ops, { allowTopLevel = false, title = '整理', record = true, job = null } = {}) {
+async function execute(ops, { allowTopLevel = false, title = '整理', record = true, job = null, shouldStop = null } = {}) {
   if (!Array.isArray(ops) || !ops.length) throw new Error('没有可执行的操作');
   const { client } = getClient();
   const token = auth.store.getToken();
   const allowed = token && Array.isArray(token.authorizedPaths) ? token.authorizedPaths : null;
   const results = [];
+  let stopped = false;
   const batchRetryable = (e) => (e instanceof BaiduApiError && isRetryableErrno(e.errno)) || !(e instanceof BaiduApiError);
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -565,6 +566,7 @@ async function execute(ops, { allowTopLevel = false, title = '整理', record = 
     const ordered = [...ops.filter((o) => o.type === 'mkdir'), ...ops.filter((o) => o.type !== 'mkdir')];
     let i = 0;
     while (i < ordered.length) {
+      if (shouldStop && shouldStop()) { stopped = true; break; }
       const op = ordered[i];
       try {
         if (op.type === 'mkdir') {
@@ -625,7 +627,7 @@ async function execute(ops, { allowTopLevel = false, title = '整理', record = 
     batchId = batch ? batch.id : null;
   }
   writeExecuteLog(title, !!client.isMock, ok, failed, results);
-  return { ok, failed, results, mock: !!client.isMock, batchId };
+  return { ok, failed, results, mock: !!client.isMock, batchId, stopped };
 }
 
 /** 把手动执行（去重/批量删除/移动等）的失败明细持久化到日志，便于事后核查真实失败原因。 */
@@ -728,6 +730,193 @@ function beginManualJob(title, total = 0) {
 }
 function endManualJob() { manualJob.active = false; }
 
+// ---------------------------------------------------------------------------
+// 手动批量任务队列：界面提交后立即入队（202 返回 taskId），后台串行执行；
+// 执行弹窗可关闭/放到后台而不影响任务，任务中心可随时调出进度与结果。
+// ---------------------------------------------------------------------------
+const taskList = []; // FIFO 插入，查找下一个 queued 任务时按插入顺序
+let taskSeq = 0;
+let queueWorkerRunning = false;
+let queueRetryTimer = null;
+const MAX_QUEUED_TASKS = 50;
+const KEEP_FINISHED_TASKS = 25;
+
+function taskCounts() {
+  let running = 0, queued = 0;
+  for (const t of taskList) {
+    if (t.status === 'running') running++;
+    else if (t.status === 'queued') queued++;
+  }
+  return { running, queued, active: running + queued };
+}
+function hasActiveQueueTasks() { return taskCounts().active > 0; }
+
+function publicTask(t) {
+  return {
+    id: t.id, kind: t.kind, title: t.title, status: t.status,
+    total: t.total, done: t.done, ok: t.ok,
+    failed: t.result ? t.result.failed : Math.max(0, t.done - t.ok),
+    createdAt: t.createdAt, startedAt: t.startedAt, finishedAt: t.finishedAt,
+    stopRequested: t.stopRequested, stopped: !!(t.result && t.result.stopped),
+    canUndo: t.kind === 'execute' && !!t.result && !!t.result.batchId && t.result.ok > 0,
+    batchId: t.kind === 'execute' && t.result ? t.result.batchId : null,
+    error: t.error,
+  };
+}
+
+function sortedPublicTasks() {
+  const rank = (t) => (t.status === 'running' ? 0 : t.status === 'queued' ? 1 : 2);
+  return [...taskList].sort((a, b) => {
+    const r = rank(a) - rank(b);
+    if (r !== 0) return r;
+    if (a.status === 'queued') return a.createdAt - b.createdAt;
+    if (rank(a) === 2) return (b.finishedAt || b.createdAt) - (a.finishedAt || a.createdAt);
+    return a.createdAt - b.createdAt;
+  }).map(publicTask);
+}
+
+function taskDetail(t) {
+  const base = { task: publicTask(t), detail: null };
+  if (!t.result) return base;
+  const fails = (t.result.results || []).filter((x) => !x.ok);
+  const reasons = new Map();
+  for (const x of fails) { const r = x.message || '操作失败'; reasons.set(r, (reasons.get(r) || 0) + 1); }
+  const skipped = t.result.skipped || [];
+  base.detail = {
+    ok: t.result.ok, failed: t.result.failed, total: t.total, done: t.done,
+    batchId: t.result.batchId || null, stopped: !!t.result.stopped,
+    reasons: [...reasons.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8).map(([reason, count]) => ({ reason, count })),
+    fails: fails.slice(0, 200).map((x) => ({ path: x.op && x.op.path, message: x.message || '操作失败' })),
+    skippedTotal: skipped.length,
+    skipped: skipped.slice(0, 80).map((s) => ({ path: s.op && s.op.path, reason: s.reason || '' })),
+  };
+  return base;
+}
+
+function trimFinishedTasks() {
+  const finished = taskList.filter((t) => !['queued', 'running'].includes(t.status));
+  while (finished.length > KEEP_FINISHED_TASKS) {
+    const oldest = finished.shift();
+    const idx = taskList.indexOf(oldest);
+    if (idx >= 0) taskList.splice(idx, 1);
+  }
+}
+
+function checkManualEnqueueAllowed() {
+  if (scan.running) { const e = new Error('扫描正在进行中，请等待扫描完成后再提交批量任务'); e.status = 409; throw e; }
+  if (automation.running || automation.resolving) { const e = new Error('自动整理任务正在运行，请等待完成或暂停后再提交'); e.status = 409; throw e; }
+  if (taskCounts().queued >= MAX_QUEUED_TASKS) { const e = new Error(`排队任务已达上限（${MAX_QUEUED_TASKS} 个），请等待部分完成后再提交`); e.status = 400; throw e; }
+}
+
+function enqueueExecuteTask({ title, ops, allowTopLevel = false }) {
+  checkManualEnqueueAllowed();
+  const task = {
+    id: `t${Date.now().toString(36)}_${++taskSeq}`, kind: 'execute', title: String(title || '整理'),
+    status: 'queued', ops, allowTopLevel: !!allowTopLevel, total: ops.length,
+    done: 0, ok: 0, createdAt: Date.now(), startedAt: null, finishedAt: null,
+    stopRequested: false, result: null, error: null,
+  };
+  taskList.push(task);
+  trimFinishedTasks();
+  setImmediate(() => pumpTaskQueue());
+  return task;
+}
+
+function enqueueUndoTask(batchId) {
+  const batch = journal.get(batchId);
+  if (!batch) { const e = new Error('找不到该批次'); e.status = 404; throw e; }
+  if (batch.undone) { const e = new Error('该批次已撤销'); e.status = 400; throw e; }
+  if (taskList.some((t) => t.kind === 'undo' && t.batchIdInput === batchId && (t.status === 'queued' || t.status === 'running'))) {
+    const e = new Error('该批次已在撤销队列中，请勿重复提交'); e.status = 409; throw e;
+  }
+  checkManualEnqueueAllowed();
+  const task = {
+    id: `t${Date.now().toString(36)}_${++taskSeq}`, kind: 'undo', title: `撤销：${batch.title || '整理'}`,
+    status: 'queued', batchIdInput: batchId, total: batch.ops ? batch.ops.length : 0,
+    done: 0, ok: 0, createdAt: Date.now(), startedAt: null, finishedAt: null,
+    stopRequested: false, result: null, error: null,
+  };
+  taskList.push(task);
+  trimFinishedTasks();
+  setImmediate(() => pumpTaskQueue());
+  return task;
+}
+
+async function runOneTask(task) {
+  task.status = 'running';
+  task.startedAt = Date.now();
+  beginManualJob(task.title, task.total);
+  // execute 内部只写 done/ok；用 sink 同时同步到任务对象和 manualJob（供旧 /api/status 轮询使用）
+  const sink = {
+    get done() { return task.done; },
+    set done(v) { task.done = v; manualJob.done = v; },
+    get ok() { return task.ok; },
+    set ok(v) { task.ok = v; manualJob.ok = v; },
+  };
+  const shouldStop = () => task.stopRequested;
+  try {
+    if (task.kind === 'execute') {
+      task.result = await execute(task.ops, { allowTopLevel: task.allowTopLevel, title: task.title, job: sink, shouldStop });
+    } else if (task.kind === 'undo') {
+      const batch = journal.get(task.batchIdInput);
+      if (!batch || batch.undone) throw new Error('该批次不存在或已被撤销');
+      const { reverse, mkdirs, skipped } = buildReverseOps(batch);
+      task.total = reverse.length + mkdirs.length;
+      manualJob.total = task.total;
+      const acc = { ok: 0, failed: 0, results: [], batchId: batch.id, stopped: false, skipped };
+      if (reverse.length) {
+        const r = await execute(reverse, { allowTopLevel: true, record: false, job: sink, shouldStop });
+        acc.ok += r.ok; acc.failed += r.failed; acc.results.push(...r.results); acc.stopped = acc.stopped || r.stopped;
+      }
+      for (const dir of mkdirs) {
+        if (task.stopRequested) { acc.stopped = true; break; }
+        const hasChild = snapshot && (snapshot.files.some((f) => f.parent === dir) || snapshot.dirs.some((d) => d.parent === dir));
+        if (hasChild) {
+          skipped.push({ op: { type: 'mkdir', path: dir }, reason: '目录非空，保留' });
+          task.done += 1; manualJob.done = task.done;
+          continue;
+        }
+        const r = await execute([{ type: 'delete', path: dir, isdir: true }], { allowTopLevel: true, record: false, job: sink, shouldStop });
+        acc.ok += r.ok; acc.failed += r.failed; acc.results.push(...r.results); acc.stopped = acc.stopped || r.stopped;
+      }
+      if (!acc.stopped) journal.markUndone(batch.id);
+      task.result = acc;
+    } else {
+      throw new Error(`未知任务类型：${task.kind}`);
+    }
+    task.status = 'done';
+    task.done = task.result.ok + task.result.failed;
+  } catch (e) {
+    task.status = 'error';
+    task.error = (e && e.message) || '任务执行异常';
+  } finally {
+    endManualJob();
+    task.finishedAt = Date.now();
+    trimFinishedTasks();
+  }
+}
+
+function pumpTaskQueue() {
+  if (queueWorkerRunning) return;
+  queueWorkerRunning = true;
+  (async () => {
+    try {
+      while (true) {
+        const task = taskList.find((t) => t.status === 'queued');
+        if (!task) break;
+        // 与旧的同步手动接口、扫描、自动整理互斥：忙时稍后重试，排队任务保持 queued
+        if (manualJob.active || scan.running || automation.running || automation.resolving) {
+          if (!queueRetryTimer) queueRetryTimer = setTimeout(() => { queueRetryTimer = null; pumpTaskQueue(); }, 2000);
+          break;
+        }
+        await runOneTask(task);
+      }
+    } finally {
+      queueWorkerRunning = false;
+    }
+  })();
+}
+
 function json(res, status, data) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(JSON.stringify(data));
@@ -787,7 +976,8 @@ async function handleApi(req, res, url) {
         token: auth.publicTokenInfo(auth.store.getToken()),
         snapshot: snapshot ? { scannedAt: snapshot.scannedAt, files: snapshot.files.length, dirs: snapshot.dirs.length, mock: snapshot.mock } : null,
         scan: { running: scan.running, done: scan.done, files: scan.files, dirs: scan.dirs, errors: scan.errors.length, pending: scan.pending, throttled: scan.throttled, startedAt: scan.startedAt, hasProgress: fs.existsSync(PROGRESS_FILE) },
-        manualBusy: manualJob.active,
+        manualBusy: manualJob.active || hasActiveQueueTasks(),
+        tasks: taskCounts(),
         manualJob: manualJob.active ? { title: manualJob.title, total: manualJob.total, done: manualJob.done, ok: manualJob.ok, startedAt: manualJob.startedAt } : null,
         dataDir: auth.DATA_DIR,
         llm: publicLlmConfig(cfg.llm),
@@ -873,7 +1063,7 @@ async function handleApi(req, res, url) {
     if (p === '/api/scan' && method === 'POST') {
       const { root = '/', resume = true } = await readBody(req);
       if (scan.running) return json(res, 409, { error: '扫描正在进行中' });
-      if (manualJob.active) return json(res, 409, { error: '批量整理正在执行中，请等待完成后再扫描' });
+      if (manualJob.active || hasActiveQueueTasks()) return json(res, 409, { error: '批量整理任务正在排队或执行中，请等待完成后再扫描' });
       if (automation.running || automation.resolving) return json(res, 409, { error: '自动整理正在进行中，请等待整理结束后再扫描' });
       scanAll(root, { resume: !!resume }).catch((e) => scan.errors.push({ path: root, message: e.message }));
       return json(res, 200, { started: true });
@@ -962,7 +1152,7 @@ async function handleApi(req, res, url) {
       return json(res, 200, automation.importTemplates(body));
     }
     if (p === '/api/automation/start' && method === 'POST') {
-      if (manualJob.active) return json(res, 409, { error: '手动批量操作正在执行中，请等待完成后再启动自动整理' });
+      if (manualJob.active || hasActiveQueueTasks()) return json(res, 409, { error: '手动批量任务正在排队或执行中，请等待完成后再启动自动整理' });
       const body = await readBody(req);
       return json(res, 200, automation.start(body));
     }
@@ -985,6 +1175,42 @@ async function handleApi(req, res, url) {
       } catch (e) {
         return json(res, 400, { error: e.message });
       }
+    }
+
+    if (p === '/api/tasks' && method === 'GET') {
+      return json(res, 200, { tasks: sortedPublicTasks(), ...taskCounts() });
+    }
+    if (p === '/api/tasks' && method === 'POST') {
+      const body = await readBody(req);
+      let t;
+      if (body.type === 'undo') {
+        if (!body.batchId) return json(res, 400, { error: '缺少批次 ID' });
+        t = enqueueUndoTask(String(body.batchId));
+      } else {
+        const ops = Array.isArray(body.ops) ? body.ops : [];
+        if (!ops.length) return json(res, 400, { error: '没有可执行的操作' });
+        t = enqueueExecuteTask({ title: body.title || '整理', ops, allowTopLevel: !!body.allowTopLevel });
+      }
+      return json(res, 202, { taskId: t.id, task: publicTask(t) });
+    }
+    if (p.startsWith('/api/tasks/') && method === 'GET') {
+      const id = decodeURIComponent(p.slice('/api/tasks/'.length));
+      const t = taskList.find((x) => x.id === id);
+      if (!t) return json(res, 404, { error: '任务不存在或记录已过期' });
+      return json(res, 200, taskDetail(t));
+    }
+    if (p.startsWith('/api/tasks/') && p.endsWith('/cancel') && method === 'POST') {
+      const id = decodeURIComponent(p.slice('/api/tasks/'.length, -'/cancel'.length));
+      const t = taskList.find((x) => x.id === id);
+      if (!t) return json(res, 404, { error: '任务不存在' });
+      if (t.status === 'queued') {
+        t.status = 'cancelled'; t.finishedAt = Date.now();
+      } else if (t.status === 'running') {
+        t.stopRequested = true;
+      } else {
+        return json(res, 400, { error: '任务已结束，无法取消' });
+      }
+      return json(res, 200, { ok: true, task: publicTask(t) });
     }
 
     if (p === '/api/execute' && method === 'POST') {
@@ -1068,7 +1294,7 @@ function startServer({ port = 0 } = {}) {
 }
 
 function isBusy() {
-  return !!(manualJob.active || scan.running || automation.running || automation.resolving);
+  return !!(manualJob.active || hasActiveQueueTasks() || scan.running || automation.running || automation.resolving);
 }
 
 module.exports = { startServer, createServer, isBusy, execute };
