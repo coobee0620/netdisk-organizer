@@ -8,6 +8,12 @@ let serverModule = null;
 let allowQuit = false;
 
 app.setName('网盘整理');
+app.setAboutPanelOptions({
+  applicationName: '网盘整理',
+  applicationVersion: app.getVersion(),
+  version: '',
+  copyright: '百度网盘文件整理工具',
+});
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 }

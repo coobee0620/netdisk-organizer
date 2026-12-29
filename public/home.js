@@ -7,12 +7,8 @@ VIEWS.home = async (view) => {
   // 未连接：引导连接（问题：扫描/连接是隐藏前置，没有引导）
   if (st && !st.mock && !st.token) {
     view.append(emptyState('cloud', '先连接你的百度网盘',
-      '连接后即可扫描并整理。也可以先用演示模式体验全部功能，不触碰真实网盘。',
-      h('button', { class: 'btn primary', onClick: () => showView('settings') }, icon('key', 14), '去连接百度网盘'),
-      h('button', { class: 'btn', onClick: async () => {
-        await api('/api/config', { method: 'POST', body: JSON.stringify({ mock: true }) });
-        await refreshStatus(); showView('home', true);
-      } }, '先用演示模式体验')));
+      '连接后即可扫描网盘并进行查重、归类和智能整理。所有操作都需要你确认后才会应用到网盘。',
+      h('button', { class: 'btn primary', onClick: () => showView('settings') }, icon('key', 14), '去连接百度网盘')));
     return;
   }
 

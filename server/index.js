@@ -19,6 +19,7 @@ const { LlmClient, publicConfig: publicLlmConfig, mergeConfig: mergeLlmConfig, v
 const { WORKSPACE_ROOT, LIBRARY_ROOT, QUARANTINE_ROOT, isUnder } = require('./templates');
 
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
+const APP_VERSION = require('../package.json').version;
 const SNAPSHOT_FILE = path.join(auth.DATA_DIR, 'snapshot.json');
 const CONCURRENCY = 8;
 const BATCH = 50;
@@ -31,7 +32,8 @@ let mockClient = null;
 
 function getClient() {
   const cfg = auth.store.getConfig();
-  if (cfg.mock || process.env.MOCK === '1') {
+  // 演示数据源仅供开发与离线测试（npm run mock / MOCK=1），不对普通用户开放配置开关。
+  if (process.env.MOCK === '1') {
     mockClient = mockClient || new MockClient();
     return { client: mockClient, mock: true };
   }
@@ -97,7 +99,7 @@ const automation = new AutomationEngine({
 });
 
 function isMockMode() {
-  return auth.store.getConfig().mock === true || process.env.MOCK === '1';
+  return process.env.MOCK === '1';
 }
 
 function loadSnapshot() {
@@ -462,34 +464,49 @@ function flushSnapshot() {
   saveSnapshot();
 }
 
-function applyToSnapshot(op, save = true) {
-  if (!snapshot) return;
+/** 整批一次性更新快照：每条路径只做常数次查表与前缀判断，避免 N 项操作 × 30 万文件的全表扫描。 */
+function applyBatchToSnapshot(ops) {
+  if (!snapshot || !ops.length) return;
   invalidateAnalysis();
-  const renamePath = (oldP, newP) => {
-    for (const list of [snapshot.files, snapshot.dirs]) {
-      for (const e of list) {
-        if (e.path === oldP) {
-          e.path = newP;
-          e.name = newP.split('/').pop();
-        } else if (e.path.startsWith(oldP + '/')) {
-          e.path = newP + e.path.slice(oldP.length);
-        }
+  const exactRenames = new Map();
+  const dirPrefixRules = [];
+  const deletedPaths = new Set();
+  for (const op of ops) {
+    if (op.type === 'mkdir') {
+      if (!snapshot.dirs.some((d) => d.path === op.path)) {
+        snapshot.dirs.push({ path: op.path, name: op.path.split('/').pop(), parent: op.path.slice(0, op.path.lastIndexOf('/')) || '/', isdir: true, size: 0, empty: true, fs_id: 'new', mtime: Date.now() / 1000 });
       }
-      for (const e of list) e.parent = e.path.slice(0, Math.max(0, e.path.lastIndexOf('/'))) || '/';
+    } else if (op.type === 'move' || op.type === 'rename') {
+      const dest = op.type === 'move' ? op.dest.replace(/\/$/, '') + '/' + (op.newname || op.path.split('/').pop()) : op.path.slice(0, op.path.lastIndexOf('/') + 1) + op.newname;
+      if (dest !== op.path) { exactRenames.set(op.path, dest); dirPrefixRules.push([op.path + '/', dest + '/']); }
+    } else if (op.type === 'delete') {
+      deletedPaths.add(op.path);
     }
-  };
-  if (op.type === 'mkdir') {
-    if (!snapshot.dirs.some((d) => d.path === op.path)) {
-      snapshot.dirs.push({ path: op.path, name: op.path.split('/').pop(), parent: op.path.slice(0, op.path.lastIndexOf('/')) || '/', isdir: true, size: 0, empty: true, fs_id: 'new', mtime: Date.now() / 1000 });
-    }
-  } else if (op.type === 'move' || op.type === 'rename') {
-    const dest = op.type === 'move' ? op.dest.replace(/\/$/, '') + '/' + (op.newname || op.path.split('/').pop()) : op.path.slice(0, op.path.lastIndexOf('/') + 1) + op.newname;
-    renamePath(op.path, dest);
-  } else if (op.type === 'delete') {
-    snapshot.files = snapshot.files.filter((e) => !(e.path === op.path || e.path.startsWith(op.path + '/')));
-    snapshot.dirs = snapshot.dirs.filter((e) => !(e.path === op.path || e.path.startsWith(op.path + '/')));
   }
-  if (save) saveSnapshot(); else snapshotDirty = true;
+  const isDeleted = (p) => {
+    let cur = p;
+    while (cur && cur !== '/') {
+      if (deletedPaths.has(cur)) return true;
+      cur = cur.slice(0, cur.lastIndexOf('/')) || '/';
+    }
+    return false;
+  };
+  const remap = (p) => {
+    let cur = p;
+    const seen = new Set();
+    while (exactRenames.has(cur) && !seen.has(cur)) { seen.add(cur); cur = exactRenames.get(cur); }
+    for (const [oldPre, newPre] of dirPrefixRules) if (cur.startsWith(oldPre)) cur = newPre + cur.slice(oldPre.length);
+    return cur;
+  };
+  const fix = (arr) => arr.filter((e) => !isDeleted(e.path)).map((e) => {
+    const np = remap(e.path);
+    const parent = np.slice(0, np.lastIndexOf('/')) || '/';
+    if (np !== e.path || e.parent !== parent) return { ...e, path: np, name: np.slice(np.lastIndexOf('/') + 1) || '/', parent };
+    return e;
+  });
+  snapshot.files = fix(snapshot.files);
+  snapshot.dirs = fix(snapshot.dirs);
+  snapshotDirty = true;
 }
 
 // ---------------------------------------------------------------------------
@@ -503,7 +520,7 @@ function validatePath(p) {
   return p.replace(/\/$/, '') || '/';
 }
 
-async function execute(ops, { allowTopLevel = false, title = '整理', record = true } = {}) {
+async function execute(ops, { allowTopLevel = false, title = '整理', record = true, job = null } = {}) {
   if (!Array.isArray(ops) || !ops.length) throw new Error('没有可执行的操作');
   const { client } = getClient();
   const token = auth.store.getToken();
@@ -531,9 +548,11 @@ async function execute(ops, { allowTopLevel = false, title = '整理', record = 
       const opObj = batchOps[sIdx];
       const r = infoByPos ? infoByPos[k] : null;
       const errno = r ? Number(r.errno || 0) : res.error ? res.error.errno : -1;
+      // 删除的幂等语义：逐项返回文件已不存在（-9/-3），目标状态已达成，视为成功并同步清理快照。
+      const idempotentDelete = !res.error && !!r && opObj.type === 'delete' && (errno === -9 || errno === -3);
       if (res.error) {
         slots[sIdx] = { op: opObj, ok: false, errno: res.error.errno, message: res.error.message };
-      } else if (r && errno === 0) {
+      } else if (r && (errno === 0 || idempotentDelete)) {
         slots[sIdx] = { op: opObj, ok: true, errno: 0, message: '' };
       } else {
         slots[sIdx] = { op: opObj, ok: false, errno: r ? errno : -1001, message: r ? describeErrno(errno) : describeErrno(-1001) };
@@ -552,11 +571,12 @@ async function execute(ops, { allowTopLevel = false, title = '整理', record = 
           const p = validatePath(op.path);
           checkScope(p, allowed, client);
           await client.ensureDir(p);
-          results.push({ op, ok: true });
+          results.push({ op, ok: true, errno: 0, message: '' });
         } else if (op.type === 'move' || op.type === 'rename' || op.type === 'delete') {
           // 把连续同类操作合并成一批
           const batch = [];
           while (i < ordered.length && ordered[i].type === op.type && batch.length < BATCH) batch.push(ordered[i++]);
+          const beforeLen = results.length;
           const slots = new Array(batch.length).fill(null);
           const payload = [];
           const validIdx = [];
@@ -578,7 +598,8 @@ async function execute(ops, { allowTopLevel = false, title = '整理', record = 
               pending = pending.filter((s) => slots[s] && !slots[s].ok && isRetryableErrno(slots[s].errno));
             }
           }
-          for (let j = 0; j < batch.length; j++) results.push(slots[j] || { op: batch[j], ok: false, message: '未执行' });
+          for (let j = 0; j < batch.length; j++) results.push(slots[j] || { op: batch[j], ok: false, errno: -1, message: '未执行' });
+          if (job) { job.done += results.length - beforeLen; job.ok += results.slice(beforeLen).filter((r) => r.ok).length; }
           continue;
         } else {
           throw new Error(`未知操作类型：${op.type}`);
@@ -586,11 +607,12 @@ async function execute(ops, { allowTopLevel = false, title = '整理', record = 
       } catch (e) {
         results.push({ op, ok: false, message: e.message });
       }
+      if (job) { job.done += 1; if (results[results.length - 1].ok) job.ok += 1; }
       i++;
     }
   } finally {
-    // 统一在结束时批量更新快照并只落盘一次（避免每条操作重写数百 MB 快照导致后端长时间卡死）。
-    for (const r of results) if (r.ok) applyToSnapshot(r.op, false);
+    // 统一在结束时一次性映射更新快照并只落盘一次（避免每条操作全表扫描与重写数百 MB 快照）。
+    applyBatchToSnapshot(results.filter((r) => r.ok).map((r) => r.op));
     flushSnapshot();
   }
 
@@ -695,6 +717,17 @@ function checkDeleteAllowed(p) {
 
 let pendingAuth = null;
 
+// 手动批量操作（执行计划 / 撤销）的全局互斥与进度状态：防止并发执行、扫描与整理互相踩踏，并让关窗保护覆盖手动任务。
+const manualJob = { active: false, title: '', total: 0, done: 0, ok: 0, startedAt: 0 };
+
+function beginManualJob(title, total = 0) {
+  if (manualJob.active) { const e = new Error('已有批量操作正在执行，请等待完成'); e.status = 409; throw e; }
+  if (scan.running) { const e = new Error('扫描正在进行中，请先等待扫描完成或点击取消扫描后再整理'); e.status = 409; throw e; }
+  if (automation.running || automation.resolving) { const e = new Error('自动整理任务正在运行，请等待完成或暂停后再执行手动操作'); e.status = 409; throw e; }
+  Object.assign(manualJob, { active: true, title, total, done: 0, ok: 0, startedAt: Date.now() });
+}
+function endManualJob() { manualJob.active = false; }
+
 function json(res, status, data) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(JSON.stringify(data));
@@ -743,16 +776,19 @@ async function handleApi(req, res, url) {
         try {
           return getClient();
         } catch (e) {
-          return { mock: cfg.mock || process.env.MOCK === '1' };
+          return { mock: process.env.MOCK === '1' };
         }
       })();
       return json(res, 200, {
         mock,
+        version: APP_VERSION,
         appKeySet: !!(cfg.appKey && cfg.appSecret),
         redirectUri: cfg.redirectUri,
         token: auth.publicTokenInfo(auth.store.getToken()),
         snapshot: snapshot ? { scannedAt: snapshot.scannedAt, files: snapshot.files.length, dirs: snapshot.dirs.length, mock: snapshot.mock } : null,
         scan: { running: scan.running, done: scan.done, files: scan.files, dirs: scan.dirs, errors: scan.errors.length, pending: scan.pending, throttled: scan.throttled, startedAt: scan.startedAt, hasProgress: fs.existsSync(PROGRESS_FILE) },
+        manualBusy: manualJob.active,
+        manualJob: manualJob.active ? { title: manualJob.title, total: manualJob.total, done: manualJob.done, ok: manualJob.ok, startedAt: manualJob.startedAt } : null,
         dataDir: auth.DATA_DIR,
         llm: publicLlmConfig(cfg.llm),
         automation: { status: automation.state.status, running: automation.running, pending: automation.pending.filter((p) => p.status === 'open').length },
@@ -766,18 +802,12 @@ async function handleApi(req, res, url) {
       if (typeof body.appKey === 'string') patch.appKey = body.appKey.trim();
       if (typeof body.appSecret === 'string') patch.appSecret = body.appSecret.trim();
       if (typeof body.redirectUri === 'string' && /^https?:\/\//.test(body.redirectUri)) patch.redirectUri = body.redirectUri.trim();
-      if (typeof body.mock === 'boolean') patch.mock = body.mock;
+      // 忽略 body.mock：演示模式不可通过配置接口开启，避免误触导致对虚拟数据操作
       if (body.llm && typeof body.llm === 'object') {
         if (body.llm.baseUrl !== undefined && !validBaseUrl(body.llm.baseUrl)) return json(res, 400, { error: '模型服务地址只允许 HTTPS 或本机 Ollama 地址' });
         patch.llm = mergeLlmConfig(cfg.llm, body.llm);
       }
-      const beforeMock = !!cfg.mock || process.env.MOCK === '1';
       auth.store.saveConfig(patch);
-      const afterMock = patch.mock === undefined ? beforeMock : !!patch.mock || process.env.MOCK === '1';
-      if (afterMock !== beforeMock) {
-        resetSnapshot();
-        mockClient = null;
-      }
       return json(res, 200, { ok: true });
     }
 
@@ -843,6 +873,7 @@ async function handleApi(req, res, url) {
     if (p === '/api/scan' && method === 'POST') {
       const { root = '/', resume = true } = await readBody(req);
       if (scan.running) return json(res, 409, { error: '扫描正在进行中' });
+      if (manualJob.active) return json(res, 409, { error: '批量整理正在执行中，请等待完成后再扫描' });
       if (automation.running || automation.resolving) return json(res, 409, { error: '自动整理正在进行中，请等待整理结束后再扫描' });
       scanAll(root, { resume: !!resume }).catch((e) => scan.errors.push({ path: root, message: e.message }));
       return json(res, 200, { started: true });
@@ -931,6 +962,7 @@ async function handleApi(req, res, url) {
       return json(res, 200, automation.importTemplates(body));
     }
     if (p === '/api/automation/start' && method === 'POST') {
+      if (manualJob.active) return json(res, 409, { error: '手动批量操作正在执行中，请等待完成后再启动自动整理' });
       const body = await readBody(req);
       return json(res, 200, automation.start(body));
     }
@@ -957,8 +989,13 @@ async function handleApi(req, res, url) {
 
     if (p === '/api/execute' && method === 'POST') {
       const body = await readBody(req);
-      const result = await execute(body.ops || [], { allowTopLevel: !!body.allowTopLevel, title: body.title || '整理' });
-      return json(res, 200, result);
+      const ops = Array.isArray(body.ops) ? body.ops : [];
+      if (!ops.length) return json(res, 400, { error: '没有可执行的操作' });
+      beginManualJob(body.title || '整理', ops.length);
+      try {
+        const result = await execute(ops, { allowTopLevel: !!body.allowTopLevel, title: body.title || '整理', job: manualJob });
+        return json(res, 200, result);
+      } finally { endManualJob(); }
     }
 
     if (p === '/api/history' && method === 'GET') return json(res, 200, { batches: journal.list() });
@@ -987,15 +1024,18 @@ async function handleApi(req, res, url) {
       const { reverse, mkdirs, skipped } = buildReverseOps(batch);
       if (!reverse.length && !mkdirs.length) return json(res, 400, { error: '该批次没有可通过接口撤销的操作（删除的文件请在百度网盘回收站恢复）', skipped });
       // 先还原移动/改名，再按更新后的快照删除已清空的目录
-      const result = reverse.length ? await execute(reverse, { allowTopLevel: true, record: false }) : { ok: 0, failed: 0, results: [] };
-      for (const dir of mkdirs) {
-        const hasChild = snapshot && (snapshot.files.some((f) => f.parent === dir) || snapshot.dirs.some((d) => d.parent === dir));
-        if (hasChild) { skipped.push({ op: { type: 'mkdir', path: dir }, reason: '目录非空，保留' }); continue; }
-        const r = await execute([{ type: 'delete', path: dir, isdir: true }], { allowTopLevel: true, record: false });
-        result.ok += r.ok; result.failed += r.failed; result.results.push(...r.results);
-      }
-      journal.markUndone(batch.id);
-      return json(res, 200, { ...result, skipped, batchId: batch.id });
+      beginManualJob('撤销操作', reverse.length + mkdirs.length);
+      try {
+        const result = reverse.length ? await execute(reverse, { allowTopLevel: true, record: false, job: manualJob }) : { ok: 0, failed: 0, results: [] };
+        for (const dir of mkdirs) {
+          const hasChild = snapshot && (snapshot.files.some((f) => f.parent === dir) || snapshot.dirs.some((d) => d.parent === dir));
+          if (hasChild) { skipped.push({ op: { type: 'mkdir', path: dir }, reason: '目录非空，保留' }); manualJob.done += 1; continue; }
+          const r = await execute([{ type: 'delete', path: dir, isdir: true }], { allowTopLevel: true, record: false, job: manualJob });
+          result.ok += r.ok; result.failed += r.failed; result.results.push(...r.results);
+        }
+        journal.markUndone(batch.id);
+        return json(res, 200, { ...result, skipped, batchId: batch.id });
+      } finally { endManualJob(); }
     }
 
     json(res, 404, { error: '接口不存在' });
@@ -1028,7 +1068,7 @@ function startServer({ port = 0 } = {}) {
 }
 
 function isBusy() {
-  return !!(scan.running || automation.running || automation.resolving);
+  return !!(manualJob.active || scan.running || automation.running || automation.resolving);
 }
 
 module.exports = { startServer, createServer, isBusy, execute };

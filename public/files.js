@@ -38,6 +38,8 @@ function previewImage(e) {
 VIEWS.files = async (view) => {
   if (!S.status || !S.status.snapshot) return noSnapshot(view);
   S.sel.clear();
+  const selCache = new Map();
+  const clearSel = () => { S.sel.clear(); selCache.clear(); headerSel.checked = false; headerSel.indeterminate = false; };
   const tableBody = h('tbody');
   const countLabel = h('span', { class: 'muted small' });
   const selLabel = h('span', { class: 'muted small' });
@@ -59,13 +61,28 @@ VIEWS.files = async (view) => {
 
   const currentList = () => (mode === 'search' ? searchResults : entries);
   const updateSel = () => {
-    [...tableBody.children].forEach((tr) => tr.classList.toggle('sel', S.sel.has(tr.dataset.path)));
+    let shownChecked = 0, shownTotal = 0;
+    [...tableBody.children].forEach((tr) => {
+      const on = S.sel.has(tr.dataset.path);
+      tr.classList.toggle('sel', on);
+      const cb = tr.querySelector('input[type=checkbox]');
+      if (cb) cb.checked = on;
+      if (cb) { shownTotal++; if (on) shownChecked++; }
+    });
+    headerSel.checked = shownTotal > 0 && shownChecked === shownTotal;
+    headerSel.indeterminate = shownChecked > 0 && shownChecked < shownTotal;
     selLabel.textContent = S.sel.size ? `已选 ${S.sel.size} 项` : '';
   };
   headerSel.addEventListener('change', () => {
-    if (headerSel.checked) currentList().forEach((e) => S.sel.add(e.path));
-    else S.sel.clear();
-    tableBody.querySelectorAll('input[type=checkbox]').forEach((c) => (c.checked = headerSel.checked));
+    const boxes = [...tableBody.querySelectorAll('input[type=checkbox]')];
+    boxes.forEach((cb) => {
+      const p = cb.closest('tr').dataset.path;
+      if (headerSel.checked) {
+        S.sel.add(p);
+        const found = entries.find((e) => e.path === p) || (searchResults || []).find((e) => e.path === p);
+        if (found) selCache.set(p, found);
+      } else S.sel.delete(p);
+    });
     updateSel();
   });
   filter.addEventListener('input', () => {
@@ -75,7 +92,7 @@ VIEWS.files = async (view) => {
   moreBtn.addEventListener('click', () => { if (mode === 'search') { visible += PAGE_SIZE; renderRows(); } else loadBrowse(false); });
   searchBtn.addEventListener('click', () => doSearch());
   searchInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') doSearch(); });
-  backBtn.addEventListener('click', () => { mode = 'browse'; searchResults = null; searchKey = ''; searchInput.value = ''; backBtn.style.display = 'none'; S.sel.clear(); crumbHost.replaceChildren(crumbs(S.cwd, nav)); loadBrowse(true); });
+  backBtn.addEventListener('click', () => { mode = 'browse'; searchResults = null; searchKey = ''; searchInput.value = ''; backBtn.style.display = 'none'; crumbHost.replaceChildren(crumbs(S.cwd, nav)); loadBrowse(true); });
 
   function browseQuery(offset) {
     return '/api/tree?path=' + encodeURIComponent(S.cwd) + '&sort=' + sort.key + '&dir=' + sort.dir +
@@ -91,6 +108,7 @@ VIEWS.files = async (view) => {
       const r = await api(browseQuery(offset));
       if (mode !== 'browse' || S.cwd !== r.path) return;
       entries = reset ? r.entries : entries.concat(r.entries);
+      r.entries.forEach((e) => selCache.set(e.path, e));
       total = r.total; hasMore = r.hasMore; nextOffset = offset + r.entries.length;
       renderRows();
     } catch (e) { countLabel.textContent = ''; toast(e.message, 'error'); }
@@ -103,7 +121,8 @@ VIEWS.files = async (view) => {
     searchBtn.disabled = true; countLabel.textContent = '搜索中…';
     try {
       const r = await api('/api/search?key=' + encodeURIComponent(key));
-      mode = 'search'; searchResults = r.list; searchKey = key; visible = PAGE_SIZE; S.sel.clear();
+      mode = 'search'; searchResults = r.list; searchKey = key; visible = PAGE_SIZE;
+      r.list.forEach((e) => selCache.set(e.path, e));
       backBtn.style.display = '';
       crumbHost.replaceChildren(h('div', { class: 'crumbs' }, icon('search', 14), h('span', { class: 'cur', text: `搜索“${key}”` })));
       renderRows();
@@ -143,7 +162,7 @@ VIEWS.files = async (view) => {
         h('td', { style: 'width:90px' }, h('span', { class: 'tag ' + (e.isdir ? 'other' : e.label || 'other'), text: e.isdir ? '文件夹' : e.label || '其他' })),
         h('td', { class: 'num', style: 'width:110px', text: fmtSize(e.size) }),
         h('td', { class: 'num muted small nowrap', style: 'width:140px', text: fmtDate(e.mtime) }));
-      cb.addEventListener('change', () => { cb.checked ? S.sel.add(e.path) : S.sel.delete(e.path); tr.classList.toggle('sel', cb.checked); updateSel(); });
+      cb.addEventListener('change', () => { if (cb.checked) { S.sel.add(e.path); selCache.set(e.path, e); } else S.sel.delete(e.path); tr.classList.toggle('sel', cb.checked); updateSel(); });
       tableBody.append(tr);
     }
     if (mode === 'search') {
@@ -170,7 +189,7 @@ VIEWS.files = async (view) => {
   };
   const nav = async (p) => {
     mode = 'browse'; searchResults = null; backBtn.style.display = 'none';
-    S.cwd = p; S.sel.clear(); headerSel.checked = false; filter.value = '';
+    S.cwd = p; clearSel(); filter.value = '';
     crumbHost.replaceChildren(crumbs(p, nav));
     loadBrowse(true);
   };
@@ -211,32 +230,38 @@ VIEWS.files = async (view) => {
 
   async function getSelectedEntries() {
     if (!S.sel.size) { toast('请先勾选文件或文件夹'); return null; }
-    return currentList().filter((e) => S.sel.has(e.path));
+    const ents = [...S.sel].map((p) => selCache.get(p)).filter(Boolean);
+    if (ents.length !== S.sel.size) toast(`有 ${S.sel.size - ents.length} 个已勾选项目详情已不在当前列表，未包含在本次操作中`, 'info');
+    return ents.length ? ents : (toast('勾选项目已失效，请重新勾选', 'error'), null);
   }
   async function moveSelected() {
     const ents = await getSelectedEntries(); if (!ents) return;
     const dest = await pickFolder({ title: `移动 ${ents.length} 项到…`, value: S.cwd });
     if (!dest) return;
-    await runPlan(ents.map((e) => ({ type: 'move', path: e.path, dest })), { title: '移动文件' });
-    mode === 'search' ? doSearch() : nav(S.cwd);
+    const r = await runPlan(ents.map((e) => ({ type: 'move', path: e.path, dest })), { title: '移动文件' });
+    if (r) clearSel();
+    mode === 'search' ? doSearch() : loadBrowse(true);
   }
   async function renameSelected() {
     const ents = await getSelectedEntries(); if (!ents) return;
+    let r = null;
     if (ents.length === 1) {
       const name = await promptDialog('重命名', '新名称', ents[0].name);
       if (!name) return;
-      await runPlan([{ type: 'rename', path: ents[0].path, newname: name }], { title: '重命名' });
+      r = await runPlan([{ type: 'rename', path: ents[0].path, newname: name }], { title: '重命名' });
     } else {
       const prefix = await promptDialog(`批量重命名（${ents.length} 项）`, '统一添加的前缀');
       if (!prefix) return;
-      await runPlan(ents.map((e) => ({ type: 'rename', path: e.path, newname: prefix + e.name })), { title: '批量添加前缀' });
+      r = await runPlan(ents.map((e) => ({ type: 'rename', path: e.path, newname: prefix + e.name })), { title: '批量添加前缀' });
     }
-    mode === 'search' ? doSearch() : nav(S.cwd);
+    if (r) clearSel();
+    mode === 'search' ? doSearch() : loadBrowse(true);
   }
   async function deleteSelected() {
     const ents = await getSelectedEntries(); if (!ents) return;
     const folders = ents.filter((e) => e.isdir).length;
-    await runPlan(ents.map((e) => ({ type: 'delete', path: e.path, isdir: !!e.isdir })), { title: `删除 ${ents.length} 项${folders ? `（含 ${folders} 个文件夹）` : ''}` });
-    mode === 'search' ? doSearch() : nav(S.cwd);
+    const r = await runPlan(ents.map((e) => ({ type: 'delete', path: e.path, isdir: !!e.isdir })), { title: `删除 ${ents.length} 项${folders ? `（含 ${folders} 个文件夹）` : ''}` });
+    if (r) clearSel();
+    mode === 'search' ? doSearch() : loadBrowse(true);
   }
 };

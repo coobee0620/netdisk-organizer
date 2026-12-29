@@ -37,6 +37,10 @@ async function renderDedupe(host) {
   S.dupSel.clear();
   let keepStrategy = 'older';
   let dupProtected = [];
+  let zeroKeepCount = 0;
+  let visibleCheckable = [];
+  let rowRefs = [];
+
   const isDupProtected = (p) => dupProtected.some((d) => p === d || p.startsWith(d.replace(/\/$/, '') + '/'));
   const stratSort = (x, y) => {
     if (keepStrategy === 'newer') return (y.ctime || 0) - (x.ctime || 0);
@@ -44,25 +48,69 @@ async function renderDedupe(host) {
     if (keepStrategy === 'shallower') return (x.path.split('/').length - y.path.split('/').length) || ((x.ctime || 0) - (y.ctime || 0));
     return (x.ctime || 0) - (y.ctime || 0);
   };
+
+  const currentGroups = () => {
+    if (S.dupTab === 'content') return a.duplicates.map((g) => ({ ...g, name: g.files[0] ? g.files[0].name : '' }));
+    if (S.dupTab === 'sameName') return a.sameName;
+    return [{ name: '空文件夹', files: a.emptyDirs, count: a.emptyDirs.length, isEmpty: true }];
+  };
+  const keeperPathOf = (files) => {
+    const first = [...files].sort(stratSort).find((f) => !isDupProtected(f.path));
+    return first ? first.path : null;
+  };
+  // 只在初始进入、切换标签、显式切换策略或点“恢复默认勾选”时重置默认选择；普通重绘绝不覆盖手动勾选。
+  function applyDefaults() {
+    S.dupSel.clear();
+    if (S.dupTab !== 'content') return; // 同名文件与空文件夹默认不勾选，防误删
+    for (const g of a.duplicates) {
+      const keep = keeperPathOf(g.files);
+      for (const f of g.files) if (!isDupProtected(f.path) && f.path !== keep) S.dupSel.add(f.path);
+    }
+  }
+  function pruneProtected() {
+    for (const p of [...S.dupSel]) if (isDupProtected(p)) S.dupSel.delete(p);
+  }
+
   const keepSel = h('select', null,
     h('option', { value: 'older', text: '保留最早' }), h('option', { value: 'newer', text: '保留最新' }),
     h('option', { value: 'larger', text: '保留最大' }), h('option', { value: 'shallower', text: '保留路径最短' }));
-  keepSel.addEventListener('change', () => { keepStrategy = keepSel.value; S.dupSel.clear(); render(); });
+  keepSel.addEventListener('change', () => { keepStrategy = keepSel.value; applyDefaults(); render(); });
   const protChips = h('span', { class: 'prot-list' });
   const renderProtChips = () => {
-    protChips.replaceChildren(...dupProtected.map((d) => h('span', { class: 'prot-chip' }, icon('shield', 12), d, h('button', { class: 'prot-x', onClick: () => { dupProtected = dupProtected.filter((x) => x !== d); S.dupSel.clear(); renderProtChips(); render(); } }, '×'))));
+    protChips.replaceChildren(...dupProtected.map((d) => h('span', { class: 'prot-chip' }, icon('shield', 12), d,
+      h('button', { class: 'prot-x', onClick: () => { dupProtected = dupProtected.filter((x) => x !== d); pruneProtected(); renderProtChips(); render(); } }, '×'))));
   };
-  const addProtBtn = h('button', { class: 'btn small', onClick: async () => { const d = await pickFolder({ title: '选择要保护的目录（不去重）', value: '/' }); if (d) { dupProtected = [...new Set([...dupProtected, d])]; S.dupSel.clear(); renderProtChips(); render(); } } }, icon('shield', 13), '保护目录');
-  const body = h('div', { class: 'scroll', style: 'max-height:calc(100vh - 340px)' });
+  const addProtBtn = h('button', { class: 'btn small', onClick: async () => {
+    const d = await pickFolder({ title: '选择要保护的目录（不去重）', value: '/' });
+    if (d) { dupProtected = [...new Set([...dupProtected, d])]; pruneProtected(); renderProtChips(); render(); }
+  } }, icon('shield', 13), '保护目录');
+
+  const body = h('div', { class: 'scroll', style: 'max-height:calc(100vh - 360px)' });
   const summary = h('span', { class: 'muted small' });
+  const riskWarn = h('span', { class: 'small risk-warn', style: 'color:var(--orange,#d97706)' });
   const execBtn = h('button', { class: 'btn danger', disabled: true }, icon('trash', 13), '删除所选');
+  const masterCb = h('input', { type: 'checkbox' });
+  const filterInput = h('input', { type: 'text', placeholder: '筛选文件名或路径…', style: 'width:200px' });
+  const filterScopeHint = h('span', { class: 'muted small' });
+  let filterTimer = null;
+  filterInput.addEventListener('input', () => { clearTimeout(filterTimer); filterTimer = setTimeout(() => render(), 200); });
+
+  masterCb.addEventListener('change', () => {
+    if (masterCb.checked) visibleCheckable.forEach((p) => S.dupSel.add(p));
+    else visibleCheckable.forEach((p) => S.dupSel.delete(p));
+    update();
+  });
+
   const tabs = h('div', { class: 'pill-tabs' },
     [['content', '内容重复', a.duplicatesTotal ?? a.duplicates.length], ['sameName', '同名文件', a.sameNameTotal ?? a.sameName.length], ['empty', '空文件夹', a.emptyDirs.length]].map(([k, t, n]) =>
       h('button', { class: S.dupTab === k ? 'active' : '', onClick: (e) => {
-        S.dupTab = k; S.dupSel.clear();
+        S.dupTab = k; applyDefaults();
         tabs.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b === e.currentTarget));
         render();
       } }, `${t} ${n}`)));
+
+  const clearSelBtn = h('button', { class: 'btn small', text: '取消全选', title: '清空当前标签页的全部勾选（包括筛选未显示的项）', onClick: () => { S.dupSel.clear(); update(); } });
+  const defaultSelBtn = h('button', { class: 'btn small ghost', text: '恢复默认勾选', onClick: () => { applyDefaults(); update(); } });
 
   host.append(
     h('div', { class: 'panel' }, h('h2', { text: '去重与清理' }),
@@ -70,80 +118,133 @@ async function renderDedupe(host) {
       a.duplicatesTruncated ? h('p', { class: 'desc', text: '重复较多，分批显示；处理后再进入本页继续。未显示的文件不会被选中或删除。' }) : null),
     h('div', { class: 'panel' },
       h('div', { class: 'row wrap', style: 'margin-bottom:10px' }, tabs, h('span', { class: 'spacer' }), summary),
-      h('div', { class: 'row wrap', style: 'margin-bottom:10px' }, h('label', { class: 'check small' }, '去重保留', keepSel), addProtBtn, protChips),
+      h('div', { class: 'row wrap', style: 'margin-bottom:10px' }, h('label', { class: 'check small' }, '保留策略', keepSel), defaultSelBtn, addProtBtn, protChips),
+      h('div', { class: 'row wrap selection-bar', style: 'margin-bottom:10px' },
+        h('label', { class: 'check small', style: 'font-weight:600;color:var(--text)', title: '勾选/取消当前显示的所有可选项目（若设置了筛选，仅作用于筛选结果）' }, masterCb, '全选当前显示'),
+        clearSelBtn, h('span', { class: 'sep' }), filterInput, filterScopeHint, h('span', { class: 'spacer' }), riskWarn),
       body,
-      h('div', { class: 'sticky-actions' }, execBtn, h('span', { class: 'muted small', text: '每组按所选策略保留一份，勾选的是将删除的副本；受保护目录不参与' }))));
+      h('div', { class: 'sticky-actions' }, execBtn, h('span', { class: 'muted small', text: '勾选的是将删除的项目；“默认保留”标签只是策略建议，也可手动勾选/改选。受保护目录不参与' }))));
 
   function update() {
     let n = 0, bytes = 0;
-    const all = S.dupTab === 'content' ? a.duplicates.flatMap((g) => g.files) : S.dupTab === 'sameName' ? a.sameName.flatMap((g) => g.files) : a.emptyDirs;
-    for (const f of all) if (S.dupSel.has(f.path)) { n++; bytes += f.size || 0; }
-    summary.textContent = n ? `已选 ${n} 项 · 约 ${fmtSize(bytes)}` : '';
+    for (const p of S.dupSel) if (selInfo.has(p)) { n++; bytes += selInfo.get(p).size || 0; }
+    summary.textContent = n ? `已选 ${n} 项 · 约 ${fmtSize(bytes)}` : '未选择项目';
     execBtn.disabled = !n;
-    body.querySelectorAll('tr[data-path]').forEach((tr) => tr.classList.toggle('sel', S.dupSel.has(tr.dataset.path)));
+    for (const r of rowRefs) {
+      const on = S.dupSel.has(r.path);
+      if (r.cb) r.cb.checked = on;
+      r.tr.classList.toggle('sel', on);
+    }
+    const selVis = visibleCheckable.filter((p) => S.dupSel.has(p)).length;
+    masterCb.checked = visibleCheckable.length > 0 && selVis === visibleCheckable.length;
+    masterCb.indeterminate = selVis > 0 && selVis < visibleCheckable.length;
+    filterScopeHint.textContent = filterInput.value.trim() ? `当前显示 ${currentVisibleGroupCount} 组` : '';
+
+    zeroKeepCount = 0;
+    if (S.dupTab !== 'empty') {
+      for (const g of currentGroups()) {
+        if (g.filesTruncated) continue; // 未显示全的组本来就有未列出的副本
+        const unprot = g.files.filter((f) => !isDupProtected(f.path));
+        if (unprot.length && unprot.every((f) => S.dupSel.has(f.path))) zeroKeepCount++;
+      }
+    }
+    riskWarn.textContent = zeroKeepCount ? `注意：${zeroKeepCount} 组全部未保护副本都被勾选，将一份不留` : '';
   }
-  function fileRows(files, { keepFirst = true } = {}) {
+
+  let selInfo = new Map();
+  let currentVisibleGroupCount = 0;
+  function fileRows(files, keeperPath) {
     const sorted = [...files].sort(stratSort);
-    let keeperAssigned = false;
     return sorted.map((f) => {
       const prot = isDupProtected(f.path);
-      const keep = keepFirst && !prot && !keeperAssigned;
-      if (keep) keeperAssigned = true;
-      if (prot) { S.dupSel.delete(f.path); }
-      else if (keep) S.dupSel.delete(f.path);
-      else if (keepFirst) S.dupSel.add(f.path);
-      const cb = h('input', { type: 'checkbox', checked: !prot && !keep && keepFirst });
-      cb.addEventListener('change', () => { cb.checked ? S.dupSel.add(f.path) : S.dupSel.delete(f.path); update(); });
-      const badge = prot ? h('span', { class: 'tag', style: 'background:var(--accent-soft);color:#0a62c9' }, '保护')
-        : keep ? h('span', { class: 'tag', style: 'background:var(--green-soft);color:#1f8a3b' }, '保留') : cb;
-      return h('tr', { 'data-path': f.path, class: [keep ? 'keep' : '', S.dupSel.has(f.path) ? 'sel' : ''].join(' ') },
-        h('td', { style: 'width:60px' }, badge),
+      const isDefaultKeeper = !prot && f.path === keeperPath;
+      const cb = prot ? null : h('input', { type: 'checkbox', checked: S.dupSel.has(f.path) });
+      if (cb) cb.addEventListener('change', () => { cb.checked ? S.dupSel.add(f.path) : S.dupSel.delete(f.path); update(); });
+      const tag = prot ? h('span', { class: 'tag', style: 'background:var(--accent-soft);color:#0a62c9' }, '保护')
+        : isDefaultKeeper ? h('span', { class: 'tag', style: 'background:var(--green-soft);color:#1f8a3b', title: '当前保留策略优先保留这一项，可取消或改选' }, '默认保留') : null;
+      const tr = h('tr', { 'data-path': f.path, class: S.dupSel.has(f.path) ? 'sel' : '' },
+        h('td', { class: 'nowrap', style: 'width:112px' }, cb, tag ? h('span', { style: cb ? 'margin-left:6px' : '' }, tag) : null),
         h('td', { class: 'mono', style: 'user-select:text' }, f.path),
         f.isdir ? h('td', { class: 'num muted', text: '文件夹' }) : h('td', { class: 'num', text: fmtSize(f.size) }),
         h('td', { class: 'num muted small nowrap', text: fmtDate(f.ctime || f.mtime) }));
+      rowRefs.push({ tr, cb, path: f.path });
+      return tr;
     });
   }
+
   function render() {
     body.replaceChildren();
-    if (S.dupTab === 'content') {
-      if (!a.duplicates.length) return body.append(h('div', { class: 'empty' }, icon('check-circle', 18), ' 没有内容重复的文件'));
-      for (const g of a.duplicates) {
-        body.append(h('div', { class: 'group' },
-          h('div', { class: 'group-head' }, h('span', { class: 'suggest-ic red' }, icon('copies', 14)),
-            h('b', { text: g.files[0].name }), h('span', { class: 'meta', text: `${g.count} 个副本 · 每个 ${fmtSize(g.size)}` }),
-            h('span', { class: 'tag' }, `可释放 ${fmtSize(g.wasted)}`),
-            g.filesTruncated ? h('span', { class: 'tag', text: `仅显示 ${g.files.length}/${g.count}` }) : null),
-          h('table', { class: 'plain' }, h('tbody', null, fileRows(g.files)))));
+    rowRefs = [];
+    visibleCheckable = [];
+    const q = filterInput.value.trim().toLowerCase();
+    const groups = currentGroups();
+
+    if (S.dupTab === 'empty') {
+      if (!a.emptyDirs.length) { currentVisibleGroupCount = 0; return update(); }
+      const dirs = q ? a.emptyDirs.filter((d) => d.path.toLowerCase().includes(q)) : a.emptyDirs;
+      currentVisibleGroupCount = dirs.length ? 1 : 0;
+      selInfo = new Map(a.emptyDirs.map((d) => [d.path, d]));
+      if (!dirs.length) body.append(h('div', { class: 'empty', text: '没有匹配筛选条件的空文件夹' }));
+      else {
+        body.append(h('table', { class: 'list' }, h('tbody', null, dirs.map((d) => {
+          const cb = h('input', { type: 'checkbox', checked: S.dupSel.has(d.path) });
+          cb.addEventListener('change', () => { cb.checked ? S.dupSel.add(d.path) : S.dupSel.delete(d.path); update(); });
+          const tr = h('tr', { 'data-path': d.path, class: S.dupSel.has(d.path) ? 'sel' : '' },
+            h('td', { style: 'width:30px' }, cb),
+            h('td', null, h('div', { class: 'cell-name' }, icon('folder-open', 14), h('span', { class: 'mono', style: 'user-select:text' }, d.path))),
+            h('td', { class: 'muted small', text: '空文件夹' }));
+          visibleCheckable.push(d.path);
+          rowRefs.push({ tr, cb, path: d.path });
+          return tr;
+        }))));
       }
-    } else if (S.dupTab === 'sameName') {
-      if (!a.sameName.length) return body.append(h('div', { class: 'empty' }, icon('check-circle', 18), ' 没有同名文件'));
-      for (const g of a.sameName) {
-        body.append(h('div', { class: 'group' },
-          h('div', { class: 'group-head' }, h('span', { class: 'suggest-ic orange' }, icon('warn', 14)),
-            h('b', { text: g.name }), h('span', { class: 'meta', text: `${g.count} 个同名文件，大小可能不同，请核对后再勾选` }),
-            g.filesTruncated ? h('span', { class: 'tag', text: `仅显示 ${g.files.length}/${g.count}` }) : null),
-          h('table', { class: 'plain' }, h('tbody', null, fileRows(g.files, { keepFirst: false })))));
-      }
-    } else {
-      if (!a.emptyDirs.length) return body.append(h('div', { class: 'empty' }, icon('check-circle', 18), ' 没有空文件夹'));
-      body.append(h('div', { class: 'row', style: 'margin-bottom:8px' },
-        h('button', { class: 'btn small', text: '全选', onClick: () => { a.emptyDirs.forEach((d) => S.dupSel.add(d.path)); body.querySelectorAll('input[type=checkbox]').forEach((c) => (c.checked = true)); update(); } }),
-        h('button', { class: 'btn small', text: '取消选择', onClick: () => { S.dupSel.clear(); body.querySelectorAll('input[type=checkbox]').forEach((c) => (c.checked = false)); update(); } })));
-      body.append(h('table', { class: 'list' }, h('tbody', null, a.emptyDirs.map((d) => {
-        const cb = h('input', { type: 'checkbox' });
-        cb.addEventListener('change', () => { cb.checked ? S.dupSel.add(d.path) : S.dupSel.delete(d.path); update(); });
-        return h('tr', { 'data-path': d.path }, h('td', { style: 'width:30px' }, cb), h('td', null, h('div', { class: 'cell-name' }, icon('folder-open', 14), h('span', { class: 'mono', style: 'user-select:text' }, d.path))), h('td', { class: 'muted small', text: '空文件夹' }));
-      }))));
+      return update();
+    }
+
+    const isContent = S.dupTab === 'content';
+    selInfo = new Map();
+    for (const g of groups) for (const f of g.files) selInfo.set(f.path, f);
+    const visGroups = groups
+      .map((g) => ({ ...g, viewFiles: q ? g.files.filter((f) => (f.name || '').toLowerCase().includes(q) || f.path.toLowerCase().includes(q)) : g.files }))
+      .filter((g) => g.viewFiles.length);
+    currentVisibleGroupCount = visGroups.length;
+    if (!groups.length) { body.append(h('div', { class: 'empty' }, icon('check-circle', 18), isContent ? ' 没有内容重复的文件' : ' 没有同名文件')); return update(); }
+    if (!visGroups.length) { body.append(h('div', { class: 'empty', text: '没有符合筛选条件的分组' })); return update(); }
+
+    for (const g of visGroups) {
+      const keeperPath = keeperPathOf(g.files);
+      const unprotPaths = g.files.filter((f) => !isDupProtected(f.path)).map((f) => f.path);
+      const gHead = h('div', { class: 'group-head' },
+        h('span', { class: 'suggest-ic ' + (isContent ? 'red' : 'orange') }, icon(isContent ? 'copies' : 'warn', 14)),
+        h('b', { text: g.name }), h('span', { class: 'meta', text: isContent ? `${g.count} 个副本 · 每个 ${fmtSize(g.size)}` : `${g.count} 个同名文件，内容可能不同，请核对后勾选` }),
+        isContent ? h('span', { class: 'tag' }, `可释放 ${fmtSize(g.wasted)}`) : null,
+        g.filesTruncated ? h('span', { class: 'tag', text: `仅显示 ${g.files.length}/${g.count}` }) : null,
+        q ? h('span', { class: 'meta', text: `筛选出 ${g.viewFiles.length} 项` }) : null,
+        h('span', { class: 'spacer' }),
+        h('button', { class: 'btn tiny', text: '本组全选', onClick: () => { unprotPaths.forEach((p) => S.dupSel.add(p)); update(); } }),
+        h('button', { class: 'btn tiny', text: '本组取消', onClick: () => { for (const f of g.files) S.dupSel.delete(f.path); update(); } }));
+      body.append(h('div', { class: 'group' }, gHead, h('table', { class: 'plain' }, h('tbody', null, fileRows(g.viewFiles, keeperPath)))));
+      visibleCheckable.push(...g.viewFiles.filter((f) => !isDupProtected(f.path)).map((f) => f.path));
     }
     update();
   }
+
+  applyDefaults();
   renderProtChips();
   render();
   execBtn.addEventListener('click', async () => {
     if (!S.dupSel.size) return toast('请先勾选要删除的项目');
+    if (zeroKeepCount > 0) {
+      const yes = await confirmDialog('部分分组将一份不留',
+        h('div', null,
+          h('p', { style: 'margin:0 0 8px' }, `当前勾选会让 ${zeroKeepCount} 个分组的未保护副本全部被删除（组内不再保留任何一份）。`),
+          h('p', { class: 'muted small', style: 'margin:0' }, '如需每组保留一份，可点击“取消全选”后改用“恢复默认勾选”；确认无误也可继续删除（文件进入网盘回收站）。')),
+        { okText: '确认这些组不留副本，继续', danger: true });
+      if (!yes) return;
+    }
     const paths = [...S.dupSel];
-    const isDir = (p) => S.dupTab === 'empty' || a.emptyDirs.some((d) => d.path === p);
-    if (await runPlan(paths.map((p) => ({ type: 'delete', path: p, isdir: isDir(p) })), { title: `删除 ${paths.length} 项` })) S.analysis = null;
+    const isDir = S.dupTab === 'empty';
+    if (await runPlan(paths.map((p) => ({ type: 'delete', path: p, isdir: isDir })), { title: `删除 ${paths.length} 项` })) S.analysis = null;
   });
 }
 function noSnapshotInline() { return h('div', { class: 'empty', text: '还没有扫描数据，请先在首页扫描网盘' }); }

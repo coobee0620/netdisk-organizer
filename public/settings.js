@@ -4,7 +4,6 @@
 VIEWS.settings = async (view) => {
   const st = S.status || (await api('/api/status').catch(() => null));
   const cfg = st || {};
-  const mock = h('input', { type: 'checkbox', checked: !!cfg.mock });
   const appKey = h('input', { type: 'text', class: 'wide', placeholder: '在开放平台创建应用后获得', spellcheck: 'false' });
   const appSecret = h('input', { type: 'password', class: 'wide', placeholder: '只保存在本机', spellcheck: 'false' });
   const redirect = h('input', { type: 'text', class: 'wide', value: cfg.redirectUri || 'http://127.0.0.1:8765/callback', spellcheck: 'false' });
@@ -81,11 +80,6 @@ VIEWS.settings = async (view) => {
     catch (e) { toast(e.message, 'error'); }
     llmSave.disabled = false;
   });
-  mock.addEventListener('change', async () => {
-    try { await api('/api/config', { method: 'POST', body: JSON.stringify({ mock: mock.checked }) }); toast(mock.checked ? '已切换到演示模式' : '已切换到真实网盘', 'success'); await refreshStatus(); showView('settings', true); }
-    catch (e) { toast(e.message, 'error'); }
-  });
-
   const advanced = h('details', { class: 'advanced' },
     h('summary', null, icon('gear', 14), '高级设置（AppKey / 大模型）'),
     h('div', { class: 'advanced-body' },
@@ -112,14 +106,23 @@ VIEWS.settings = async (view) => {
           h('li', null, '在「安全设置」添加回调地址 ', h('code', { class: 'k', text: 'http://127.0.0.1:8765/callback' }), '，修改后最多 1 小时生效。'),
           h('li', null, '回到上方点「发起授权」，在打开的页面选择全盘授权并确认。')))));
 
+  const versionText = cfg.version ? `v${cfg.version}` : '';
+  const aboutPanel = h('div', { class: 'panel' },
+    h('div', { class: 'row' }, h('h2', { style: 'margin:0', text: '关于' }), h('span', { class: 'status-chip ok', text: `网盘整理 ${versionText}` }), h('span', { class: 'spacer' }),
+      h('button', { class: 'btn small', onClick: exportOrganizeLogs }, icon('doc', 13), '导出日志'),
+      h('a', { class: 'btn small', href: 'https://github.com/coobee0620/netdisk-organizer/releases/latest', target: '_blank', text: '前往 GitHub 查看新版本' })),
+    h('p', { class: 'desc', text: '百度网盘文件整理工具：支持内容查重、空目录清理、按类型归类、文件批量管理与 AI 辅助整理。配置和令牌只保存在本机，不会上传。' }),
+    h('div', { class: 'kv' },
+      h('span', { class: 'k', text: '当前版本' }), h('span', { class: 'v', text: versionText || '未知' }),
+      h('span', { class: 'k', text: '数据目录' }), h('span', { class: 'v', text: cfg.dataDir || '-' }),
+      h('span', { class: 'k', text: '反馈与更新' }), h('span', { class: 'v' }, h('a', { href: 'https://github.com/coobee0620/netdisk-organizer/releases', target: '_blank', text: 'GitHub Releases（下载安装包）' }))));
+
   view.append(
-    h('div', { class: 'panel' },
-      h('div', { class: 'row' }, h('label', { class: 'check', style: 'font-weight:600;color:var(--text)' }, mock, '演示模式'), h('span', { class: 'spacer' }), cfg.mock ? h('span', { class: 'status-chip mock', text: '当前使用虚拟数据' }) : h('span', { class: 'status-chip ok', text: '真实网盘' })),
-      h('p', { class: 'desc', text: '演示模式用虚拟数据，不连接真实网盘，适合先体验。配置和令牌只保存在本机，不会上传。' })),
     h('div', { class: 'panel' }, h('h2', { text: '百度网盘授权' }), tokenBox,
       h('div', { class: 'row', style: 'margin-top:12px' }, authBtn, h('span', { class: 'muted small', text: '点击后打开浏览器，请在授权页选择「全盘授权」。' })),
       h('div', { style: 'margin-top:8px' }, manualLink), manualBox),
-    advanced);
+    advanced,
+    aboutPanel);
 };
 
 // ---------- 启动 ----------

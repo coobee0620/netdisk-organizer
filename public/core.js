@@ -186,7 +186,7 @@ async function refreshStatus() {
   }
   renderStatus();
   clearTimeout(S.pollTimer);
-  if (S.status && S.status.scan.running) S.pollTimer = setTimeout(refreshStatus, 1500);
+  if (S.status && (S.status.scan.running || S.status.manualBusy)) S.pollTimer = setTimeout(refreshStatus, 1500);
   else if (S.status && S.analysis === undefined) {
     S.analysis = null;
     showView(S.view);
@@ -213,12 +213,14 @@ function renderStatus() {
     badge.textContent = '未授权';
   }
   const sp = st.snapshot;
-  foot.textContent = sp
+  const verText = st.version ? `\n版本 v${st.version}` : '';
+  foot.textContent = (sp
     ? `上次扫描 ${fmtDate(sp.scannedAt / 1000)}\n${sp.files.toLocaleString()} 个文件 · ${sp.dirs.toLocaleString()} 个文件夹`
-    : '尚未扫描';
+    : '尚未扫描') + verText;
   const scanning = !!st.scan.running;
   $('#scan-progress').classList.toggle('hidden', !scanning);
   $('#scan-btn').classList.toggle('hidden', scanning);
+  $('#scan-btn').disabled = !!st.manualBusy;
   const scanBtnLabel = $('#scan-btn .lbl');
   if (scanBtnLabel) scanBtnLabel.textContent = st.scan.hasProgress && !scanning ? '继续扫描' : '扫描网盘';
   if (scanning) {
@@ -275,6 +277,7 @@ async function loadAnalysis(force = false, details = false, writableOnly = false
 
 // ---------- 执行整理计划 ----------
 async function runPlan(ops, { allowTopLevel = false, title = '执行整理' } = {}) {
+  if (S.planRunning) { toast('已有批量操作正在执行，请等待完成', 'info'); return null; }
   if (!ops.length) {
     toast('没有需要执行的操作');
     return null;
@@ -311,12 +314,39 @@ async function runPlan(ops, { allowTopLevel = false, title = '执行整理' } = 
     { okText: '开始执行', danger: deletes.length > 0 });
   if (!ok) return null;
 
-  const list = h('div', null, h('p', { class: 'muted', style: 'margin:0' }, '正在执行，请稍候…'));
+  S.planRunning = true;
+  const progText = h('p', { class: 'muted', style: 'margin:0 0 8px', text: `正在执行：0 / ${ops.length} 项` });
+  const progFill = h('div', { class: 'progress-inner', style: 'width:0%' });
+  const progWrap = h('div', { style: 'margin-bottom:14px' },
+    progText,
+    h('div', { class: 'progress-outer' }, progFill),
+    h('p', { class: 'muted small progress-tip', style: 'margin:6px 0 0' }, '操作期间请勿退出软件；移动和删除大量文件时百度后台可能需要一些时间。'));
+  const resultBox = h('div');
+  const list = h('div', null, progWrap, resultBox);
   const m = modal({ title: '执行结果', body: list, closable: false });
+  const poll = setInterval(async () => {
+    try {
+      const st = await api('/api/status');
+      const mj = st && st.manualJob;
+      if (mj && mj.total) {
+        const pct = Math.min(100, (mj.done / mj.total) * 100);
+        progText.textContent = `正在执行：已处理 ${mj.done} / ${mj.total} 项`;
+        progFill.style.width = pct.toFixed(1) + '%';
+      } else {
+        progText.textContent = `正在执行批量请求，已耗时 ${Math.round((Date.now() - t0) / 1000)} 秒…`;
+      }
+    } catch {}
+  }, 1500);
+  const t0 = Date.now();
   try {
     const r = await api('/api/execute', { method: 'POST', body: JSON.stringify({ ops, allowTopLevel: allow, title }) });
+    clearInterval(poll);
     S.analysis = null;
-    list.replaceChildren(
+    progFill.style.width = '100%';
+    progText.textContent = `执行完成：共 ${r.results.length} 项`;
+    const tip = progWrap.querySelector('.progress-tip');
+    if (tip) tip.remove();
+    resultBox.replaceChildren(
       h('div', { class: 'result' },
         h('span', { class: 'result-pill ok' }, icon('check-circle', 13), `成功 ${r.ok}`),
         r.failed ? h('span', { class: 'result-pill bad' }, icon('x-circle', 13), `失败 ${r.failed}`) : null),
@@ -325,13 +355,13 @@ async function runPlan(ops, { allowTopLevel = false, title = '执行整理' } = 
     if (fails.length) {
       const reasons = new Map();
       for (const x of fails) { const reason = x.message || '操作失败'; reasons.set(reason, (reasons.get(reason) || 0) + 1); }
-      list.append(
+      resultBox.append(
         h('p', { class: 'muted small', style: 'margin:0 0 6px', text: '以下条目需要留意：' }),
         h('div', { class: 'failure-summary' }, [...reasons.entries()].slice(0, 8).map(([reason, count]) => h('div', { class: 'failure-reason' }, h('b', { text: `${count} 项` }), h('span', { text: reason })))),
         h('div', { class: 'failure-list' }, fails.slice(0, 200).map((x) => h('div', { class: 'failure-row' }, h('div', { class: 'mono', text: x.op.path }), h('div', { class: 'muted small', text: x.message || '操作失败' })))));
-      if (fails.length > 200) list.append(h('p', { class: 'muted small', text: `还有 ${fails.length - 200} 项未显示` }));
+      if (fails.length > 200) resultBox.append(h('p', { class: 'muted small', text: `还有 ${fails.length - 200} 项未显示（完整明细可在“设置 → 关于 → 导出日志”查看）` }));
     } else {
-      list.append(h('p', { style: 'margin:0' }, '全部操作已完成。'));
+      resultBox.append(h('p', { style: 'margin:0' }, '全部操作已完成。'));
     }
     const closeBtn = h('button', { class: 'btn primary', text: '好' });
     const footer = [];
@@ -353,9 +383,12 @@ async function runPlan(ops, { allowTopLevel = false, title = '执行整理' } = 
     showView(S.view, true);
     return r;
   } catch (e) {
+    clearInterval(poll);
     m.close();
     toast(e.message, 'error');
     return null;
+  } finally {
+    S.planRunning = false;
   }
 }
 
@@ -392,6 +425,16 @@ async function undoBatch(batchId) {
 }
 
 const KIND_NAMES = { mkdir: '新建文件夹', move: '移动', rename: '重命名', delete: '删除' };
+async function exportOrganizeLogs() {
+  try {
+    const r = await api('/api/logs/export');
+    if (!r.content) { toast('还没有整理日志', 'error'); return; }
+    const blob = new Blob([r.content], { type: 'application/x-ndjson' });
+    const a = h('a', { href: URL.createObjectURL(blob), download: '网盘整理日志.jsonl' });
+    document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    toast(r.truncated ? '日志已导出（仅最近部分）' : '整理日志已导出', 'success');
+  } catch (e) { toast(e.message, 'error'); }
+}
 function historySection() {
   const exportBtn = h('button', { class: 'btn small ghost', onClick: async () => {
     try {
@@ -402,16 +445,7 @@ function historySection() {
       toast('操作历史已导出', 'success');
     } catch (e) { toast(e.message, 'error'); }
   } }, icon('download', 13), '导出');
-  const logsBtn = h('button', { class: 'btn small ghost', onClick: async () => {
-    try {
-      const r = await api('/api/logs/export');
-      if (!r.content) { toast('还没有整理日志', 'error'); return; }
-      const blob = new Blob([r.content], { type: 'application/x-ndjson' });
-      const a = h('a', { href: URL.createObjectURL(blob), download: '网盘整理日志.jsonl' });
-      document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-      toast(r.truncated ? '日志已导出（仅最近部分）' : '整理日志已导出', 'success');
-    } catch (e) { toast(e.message, 'error'); }
-  } }, icon('doc', 13), '导出日志');
+  const logsBtn = h('button', { class: 'btn small ghost', onClick: exportOrganizeLogs }, icon('doc', 13), '导出日志');
   const panel = h('div', { class: 'panel' }, h('div', { class: 'row' }, h('h2', { style: 'margin:0', text: '最近操作' }), h('span', { class: 'spacer' }), h('span', { class: 'muted small', text: '移动 / 重命名可撤销，删除请在回收站恢复' }), logsBtn, exportBtn));
   const body = h('div');
   panel.append(body);

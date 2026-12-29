@@ -51,9 +51,16 @@ function writeJson(file, obj, mode = 0o600) {
 }
 
 const store = {
-  getConfig: () => ({ redirectUri: DEFAULT_REDIRECT_URI, mock: false, ...readJson(CONFIG_FILE, {}) }),
+  // mock 字段不再从用户配置读取：历史配置里残留的 mock:true 一律忽略，避免误进虚拟数据模式。
+  getConfig: () => {
+    const c = { ...readJson(CONFIG_FILE, {}), mock: false };
+    if (!c.redirectUri) c.redirectUri = DEFAULT_REDIRECT_URI;
+    return c;
+  },
   saveConfig(patch) {
-    const next = { ...store.getConfig(), ...patch };
+    const clean = { ...(patch || {}) };
+    delete clean.mock; // 演示数据源只允许开发者以 MOCK=1 启动，禁止通过配置接口开启
+    const next = { ...store.getConfig(), ...clean, mock: false };
     writeJson(CONFIG_FILE, next);
     return next;
   },

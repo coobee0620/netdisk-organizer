@@ -86,7 +86,7 @@ test('execute 单项级频控（31034）只重试失败子集，成功项 messag
   MockClient.prototype.filemanager = async function (opera, filelist) {
     seenLists.push(filelist.slice());
     return {
-      info: filelist.map((p) => ({ path: p, errno: p === '/d/f003.pdf' && seenLists.length === 1 ? 31034 : p === '/d/f005.pdf' ? -9 : 0 })),
+      info: filelist.map((p) => ({ path: p, errno: p === '/d/f003.pdf' && seenLists.length === 1 ? 31034 : p === '/d/f005.pdf' ? -7 : 0 })),
       taskid: null,
     };
   };
@@ -103,7 +103,7 @@ test('execute 单项级频控（31034）只重试失败子集，成功项 messag
     const lastLine = fs.readFileSync(path.join(dir, logFiles[0]), 'utf8').trim().split('\n').pop();
     const rec = JSON.parse(lastLine);
     assert.equal(rec.failed, 1);
-    assert.equal(rec.failures[0].errno, -9);
+    assert.equal(rec.failures[0].errno, -7);
   } finally { MockClient.prototype.filemanager = orig; }
 });
 
@@ -132,4 +132,19 @@ test('_applyBatch 单项级瞬时错误重试后成功，不记失败；_restore
   await engine._restore(client, [f]);
   assert.equal(f.quarantine, '/隔离/f1.pdf', 'info[0].errno 非 0 时不能当作还原成功');
   assert.ok(engine.state.failures.some((x) => /还原失败/.test(x.message)));
+});
+
+test('删除幂等：逐项返回 -9（文件已不存在）视为成功，不进入重试和失败统计', async () => {
+  const orig = MockClient.prototype.filemanager;
+  const calls = [];
+  MockClient.prototype.filemanager = async function (opera, filelist) {
+    calls.push(filelist.slice());
+    return { info: filelist.map((p) => ({ path: p, errno: p === '/gone.pdf' ? -9 : 0 })), taskid: null };
+  };
+  try {
+    const r = await execute([{ type: 'delete', path: '/gone.pdf' }, { type: 'delete', path: '/exists.pdf' }], { allowTopLevel: true, record: false });
+    assert.equal(r.ok, 2);
+    assert.equal(r.failed, 0);
+    assert.equal(calls.length, 1, '-9 是幂等成功，不应重试');
+  } finally { MockClient.prototype.filemanager = orig; }
 });
