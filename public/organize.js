@@ -10,14 +10,14 @@ VIEWS.organize = async (view) => {
   if (!S.status || !S.status.snapshot) return noSnapshot(view);
   const root = h('div', { class: 'view-inner' });
   view.append(root);
-  const goals = [['dedupe', '去重', 'copies'], ['categorize', '归类', 'wand'], ['rename', '重命名', 'pencil'], ['ai', '智能整理', 'sparkle']];
+  const goals = [['dedupe', '去重'], ['categorize', '归类'], ['rename', '重命名'], ['ai', '方案整理']];
   const tabBar = h('div', { class: 'goal-tabs' });
   const host = h('div');
   root.append(tabBar, host);
 
   function renderTabs() {
-    tabBar.replaceChildren(...goals.map(([key, label, ic]) =>
-      h('button', { class: 'goal-tab' + (S.organizeGoal === key ? ' active' : ''), onClick: () => { S.organizeGoal = key; renderTabs(); renderGoal(); } }, icon(ic, 15), label)));
+    tabBar.replaceChildren(...goals.map(([key, label]) =>
+      h('button', { class: 'goal-tab' + (S.organizeGoal === key ? ' active' : ''), onClick: () => { S.organizeGoal = key; renderTabs(); renderGoal(); } }, label)));
   }
   function renderGoal() {
     host.replaceChildren();
@@ -85,7 +85,7 @@ async function renderDedupe(host) {
     if (d) { dupProtected = [...new Set([...dupProtected, d])]; pruneProtected(); renderProtChips(); render(); }
   } }, icon('shield', 13), '保护目录');
 
-  const body = h('div', { class: 'scroll', style: 'max-height:calc(100vh - 360px)' });
+  const body = h('div', { class: 'scroll', style: 'max-height:calc(100vh - 390px)' });
   const summary = h('span', { class: 'muted small' });
   const riskWarn = h('span', { class: 'small risk-warn', style: 'color:var(--orange,#d97706)' });
   const execBtn = h('button', { class: 'btn danger', disabled: true }, icon('trash', 13), '删除所选');
@@ -114,7 +114,7 @@ async function renderDedupe(host) {
 
   host.append(
     h('div', { class: 'panel' }, h('h2', { text: '去重与清理' }),
-      h('p', { class: 'desc', text: '「内容重复」按文件哈希判断，内容完全相同，可放心去重；「同名文件」只是名字相同，内容可能不同，请核对后再删。删除的文件会进入百度网盘回收站。' }),
+      h('p', { class: 'desc', text: '内容重复按哈希判定；同名文件内容可能不同，请核对后再删。删除后可在网盘回收站恢复。' }),
       a.duplicatesTruncated ? h('p', { class: 'desc', text: '重复较多，分批显示；处理后再进入本页继续。未显示的文件不会被选中或删除。' }) : null),
     h('div', { class: 'panel' },
       h('div', { class: 'row wrap', style: 'margin-bottom:10px' }, tabs, h('span', { class: 'spacer' }), summary),
@@ -123,7 +123,7 @@ async function renderDedupe(host) {
         h('label', { class: 'check small', style: 'font-weight:600;color:var(--text)', title: '勾选/取消当前显示的所有可选项目（若设置了筛选，仅作用于筛选结果）' }, masterCb, '全选当前显示'),
         clearSelBtn, h('span', { class: 'sep' }), filterInput, filterScopeHint, h('span', { class: 'spacer' }), riskWarn),
       body,
-      h('div', { class: 'sticky-actions' }, execBtn, h('span', { class: 'muted small', text: '勾选的是将删除的项目；“默认保留”标签只是策略建议，也可手动勾选/改选。受保护目录不参与' }))));
+      h('div', { class: 'sticky-actions' }, execBtn, h('span', { class: 'muted small', text: '勾选项将被删除；「默认保留」仅作建议可改选，保护目录不受影响' }))));
 
   function update() {
     let n = 0, bytes = 0;
@@ -160,8 +160,8 @@ async function renderDedupe(host) {
       const isDefaultKeeper = !prot && f.path === keeperPath;
       const cb = prot ? null : h('input', { type: 'checkbox', checked: S.dupSel.has(f.path) });
       if (cb) cb.addEventListener('change', () => { cb.checked ? S.dupSel.add(f.path) : S.dupSel.delete(f.path); update(); });
-      const tag = prot ? h('span', { class: 'tag', style: 'background:var(--accent-soft);color:#0a62c9' }, '保护')
-        : isDefaultKeeper ? h('span', { class: 'tag', style: 'background:var(--green-soft);color:#1f8a3b', title: '当前保留策略优先保留这一项，可取消或改选' }, '默认保留') : null;
+      const tag = prot ? h('span', { class: 'tag' }, '保护')
+        : isDefaultKeeper ? h('span', { class: 'tag', title: '按当前策略优先保留，可改选' }, '默认保留') : null;
       const tr = h('tr', { 'data-path': f.path, class: S.dupSel.has(f.path) ? 'sel' : '' },
         h('td', { class: 'nowrap', style: 'width:112px' }, cb, tag ? h('span', { style: cb ? 'margin-left:6px' : '' }, tag) : null),
         h('td', { class: 'mono', style: 'user-select:text' }, f.path),
@@ -215,9 +215,8 @@ async function renderDedupe(host) {
       const keeperPath = keeperPathOf(g.files);
       const unprotPaths = g.files.filter((f) => !isDupProtected(f.path)).map((f) => f.path);
       const gHead = h('div', { class: 'group-head' },
-        h('span', { class: 'suggest-ic ' + (isContent ? 'red' : 'orange') }, icon(isContent ? 'copies' : 'warn', 14)),
         h('b', { text: g.name }), h('span', { class: 'meta', text: isContent ? `${g.count} 个副本 · 每个 ${fmtSize(g.size)}` : `${g.count} 个同名文件，内容可能不同，请核对后勾选` }),
-        isContent ? h('span', { class: 'tag' }, `可释放 ${fmtSize(g.wasted)}`) : null,
+        isContent ? h('span', { class: 'meta', text: `可释放 ${fmtSize(g.wasted)}` }) : null,
         g.filesTruncated ? h('span', { class: 'tag', text: `仅显示 ${g.files.length}/${g.count}` }) : null,
         q ? h('span', { class: 'meta', text: `筛选出 ${g.viewFiles.length} 项` }) : null,
         h('span', { class: 'spacer' }),
@@ -271,12 +270,12 @@ async function renderCategorize(host) {
       cb.addEventListener('change', () => (r.on = cb.checked));
       inp.addEventListener('input', () => (r.folder = inp.value.trim()));
       return h('tr', null, h('td', null, cb),
-        h('td', null, h('div', { class: 'cell-name' }, icon(LABEL_ICONS[r.label] || 'file', 14), h('span', { class: 'tag ' + r.label, text: r.label }))),
+        h('td', null, h('span', { class: 'tag', text: r.label })),
         h('td', null, inp));
     })));
   host.append(
     h('div', { class: 'panel' }, h('h2', { text: '按类型归类' }),
-      h('p', { class: 'desc', text: '把来源目录里的文件按类型移动到目标目录下对应文件夹。只处理文件，不移动文件夹本身。' }),
+      h('p', { class: 'desc', text: '把来源目录里的文件按类型移入目标目录下的对应文件夹，不移动文件夹本身。' }),
       h('div', { class: 'inline-fields' },
         h('div', { class: 'field', style: 'flex:1;min-width:200px' }, h('label', { text: '来源目录' }), sourceBtn),
         h('div', { class: 'field', style: 'flex:1;min-width:200px' }, h('label', { text: '目标目录' }), targetBtn),
@@ -284,7 +283,7 @@ async function renderCategorize(host) {
         h('div', { class: 'field' }, h('label', { text: ' ' }), h('label', { class: 'check' }, byYear, '再按年份分文件夹'))),
       h('div', { style: 'margin:12px 0 4px' }, ruleTable)),
     h('div', { class: 'panel' },
-      h('div', { class: 'row', style: 'margin-bottom:10px' }, h('h2', { style: 'margin:0' }, '预览'), h('button', { class: 'btn', onClick: () => generate() }, icon('wand', 13), '生成预览'), summary),
+      h('div', { class: 'row', style: 'margin-bottom:10px' }, h('h2', { style: 'margin:0' }, '预览'), h('button', { class: 'btn', onClick: () => generate() }, '生成预览'), summary),
       preview,
       h('div', { class: 'sticky-actions' }, execBtn, h('span', { class: 'muted small', text: '执行前会再次确认，执行后可撤销' }))));
   async function generate() {
@@ -370,7 +369,7 @@ async function renderRename(host) {
         h('div', { class: 'field' }, h('label', { text: ' ' }), h('label', { class: 'check' }, recursive, '包含子文件夹'))),
       ruleBox),
     h('div', { class: 'panel' },
-      h('div', { class: 'row', style: 'margin-bottom:10px' }, h('h2', { style: 'margin:0' }, '预览'), h('button', { class: 'btn', onClick: () => generate() }, icon('wand', 13), '生成预览'), summary),
+      h('div', { class: 'row', style: 'margin-bottom:10px' }, h('h2', { style: 'margin:0' }, '预览'), h('button', { class: 'btn', onClick: () => generate() }, '生成预览'), summary),
       preview,
       h('div', { class: 'sticky-actions' }, execBtn, h('span', { class: 'muted small', text: '执行前会再次确认，执行后可撤销' }))));
   async function generate() {
@@ -392,7 +391,7 @@ async function renderRename(host) {
         const key = joinPath(f.parent, nn);
         if (existing.has(key)) {
           collisions++;
-          rows.push(h('tr', { class: 'muted' }, h('td', null, h('div', { class: 'cell-name' }, iconForEntry(f), h('span', { class: 'diff-old', text: f.name }), h('span', { class: 'muted' }, '→'), h('span', { class: 'diff-new', text: nn }), h('span', { class: 'tag', style: 'background:var(--red-soft);color:#c22b22', text: '同名已存在，跳过' }))), h('td', { class: 'mono muted', text: f.parent })));
+          rows.push(h('tr', { class: 'muted' }, h('td', null, h('div', { class: 'cell-name' }, iconForEntry(f), h('span', { class: 'diff-old', text: f.name }), h('span', { class: 'muted' }, '→'), h('span', { class: 'diff-new', text: nn }), h('span', { class: 'small', style: 'color:#c42b1c', text: '同名已存在，跳过' }))), h('td', { class: 'mono muted', text: f.parent })));
           continue;
         }
         plan.push({ type: 'rename', path: f.path, newname: nn });
@@ -429,14 +428,14 @@ async function renderAI(host) {
   function render() {
     wrap.replaceChildren(
       h('div', { class: 'panel' },
-        h('div', { class: 'row' }, h('h2', { style: 'margin:0', text: '智能整理' }), h('span', { class: 'spacer' }), h('span', { class: 'status-chip ' + (data.llm?.enabled ? 'ok' : 'mock'), text: data.llm?.enabled ? `大模型：${data.llm.model}` : '未接入大模型，用本地规则' })),
-        h('p', { class: 'desc', text: '选择模板或描述你的需求，生成方案并预览，确认后开始。确认前不会修改网盘。' }),
+        h('div', { class: 'row', style: 'margin-bottom:4px' }, h('span', { class: 'muted small', text: data.llm?.enabled ? `模型：${data.llm.model}` : '本地规则（未接入模型）' })),
+        h('p', { class: 'desc', text: '选择模板或输入整理要求，先生成方案，确认后再执行。' }),
         h('div', { class: 'inline-fields' }, h('div', { class: 'field', style: 'flex:1;min-width:220px' }, h('label', { text: '模板' }), templateSelect)),
-        h('div', { class: 'field', style: 'margin-top:10px' }, h('label', { text: '你的整理意图' }), intent),
+        h('div', { class: 'field', style: 'margin-top:10px' }, h('label', { text: '整理要求' }), intent),
         h('div', { class: 'row', style: 'margin-top:10px' }, h('button', { class: 'btn primary', onClick: async () => {
           try { await api('/api/automation/plan', { method: 'POST', body: JSON.stringify({ intent: intent.value, templateId: selectedTemplate }) }); toast('方案已生成', 'success'); await refresh(); }
           catch (e) { toast(e.message, 'error'); }
-        } }, icon('sparkle', 14), '生成方案'))),
+        } }, '生成方案'))),
       planHost, runHost, pendingHost);
     renderPlan(); renderRun(); renderPending();
   }
@@ -474,10 +473,10 @@ async function renderAI(host) {
       actions.append(h('button', { class: 'btn primary', onClick: async () => {
         try { await api('/api/automation/plan/confirm', { method: 'POST', body: JSON.stringify({ planId: p.id }) }); await api('/api/automation/start', { method: 'POST', body: JSON.stringify({ planId: p.id }) }); toast('已开始整理', 'success'); await refresh(); }
         catch (e) { toast(e.message, 'error'); }
-      } }, icon('sparkle', 14), '确认并开始整理'));
+      } }, '确认并开始整理'));
       actions.append(h('button', { class: 'btn ghost', onClick: async () => { try { await api('/api/automation/plan/discard', { method: 'POST' }); await refresh(); } catch (e) { toast(e.message, 'error'); } } }, '放弃'));
     } else if (p.status === 'confirmed' && data.status !== 'running') {
-      actions.append(h('button', { class: 'btn primary', onClick: async () => { try { await api('/api/automation/start', { method: 'POST', body: JSON.stringify({ planId: p.id }) }); toast('开始整理', 'success'); await refresh(); } catch (e) { toast(e.message, 'error'); } } }, icon('sparkle', 14), '开始整理'));
+      actions.append(h('button', { class: 'btn primary', onClick: async () => { try { await api('/api/automation/start', { method: 'POST', body: JSON.stringify({ planId: p.id }) }); toast('开始整理', 'success'); await refresh(); } catch (e) { toast(e.message, 'error'); } } }, '开始整理'));
       actions.append(h('button', { class: 'btn', onClick: async () => {
         const name = await promptDialog('保存为模板', '模板名称'); if (!name) return;
         const description = await promptDialog('模板说明', '简短描述这个模板的用途', plan.summary || '');
@@ -552,7 +551,7 @@ async function renderAI(host) {
       counts.scanErrors ? h('p', { class: 'desc', style: 'color:var(--orange)', text: `有 ${counts.scanErrors} 个目录扫描失败被跳过，其余部分已继续处理。` }) : null,
       (data.failures && data.failures.length) ? h('div', { class: 'assumption-box' }, h('b', { text: '部分失败项（已跳过，未影响其余）' }), h('ul', null, ...data.failures.slice(0, 10).map((f) => h('li', { text: `${f.path || ''} · ${f.message || ''}` })))) : null,
       running ? h('div', { class: 'row', style: 'margin-top:10px' }, h('button', { class: 'btn', onClick: async () => { await api('/api/automation/pause', { method: 'POST' }); refresh(); } }, '暂停'), h('button', { class: 'btn danger', onClick: async () => { await api('/api/automation/cancel', { method: 'POST' }); refresh(); } }, '紧急停止')) : null,
-      canResume ? h('div', { class: 'row', style: 'margin-top:10px' }, h('button', { class: 'btn primary', onClick: async () => { try { await api('/api/automation/start', { method: 'POST', body: JSON.stringify({ planId: data.plan.id }) }); toast('已重新开始，正在重新扫描', 'success'); await refresh(); } catch (e) { toast(e.message, 'error'); } } }, icon('sparkle', 14), '继续整理（重新扫描）')) : null));
+      canResume ? h('div', { class: 'row', style: 'margin-top:10px' }, h('button', { class: 'btn primary', onClick: async () => { try { await api('/api/automation/start', { method: 'POST', body: JSON.stringify({ planId: data.plan.id }) }); toast('已重新开始，正在重新扫描', 'success'); await refresh(); } catch (e) { toast(e.message, 'error'); } } }, '继续整理（重新扫描）')) : null));
   }
   function renderPending() {
     pendingHost.replaceChildren();

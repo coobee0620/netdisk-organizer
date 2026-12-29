@@ -217,12 +217,12 @@ function openTaskModal(taskId) {
 
       bodyBox.replaceChildren(
         h('div', { class: 'row', style: 'margin-bottom:10px' },
-          taskStatusChip(task), h('span', { class: 'muted small', text: posText + '任务在后台串行执行，关闭本窗口不会中断。' })),
+          taskStatusChip(task), h('span', { class: 'muted small', text: posText + '关闭本窗口不会中断任务。' })),
         progText,
         h('div', { class: 'progress-outer' }, progFill),
         progMeta,
         h('p', { class: 'muted small', style: 'margin:14px 0 0;padding:10px 12px;background:var(--fill);border-radius:8px',
-          text: isRun ? '提示：点击「放到后台运行」或直接关闭本窗口，任务会继续执行；你可以去整理、浏览文件或查看其他分组，之后在右侧「任务队列」或右下角悬浮卡片随时调出本窗口。' : '提示：你可以关闭本窗口去忙别的，轮到该任务时会自动开始，完成后会在顶部弹出结果通知。' }));
+          text: isRun ? '关闭本窗口不影响执行，可在「任务队列」或右下角进度卡随时调出。' : '关闭本窗口不影响排队，开始执行或完成后会显示进度。' }));
 
       const stopSlot = h('div', { class: 'row', style: 'gap:6px' });
       if (task.stopRequested) {
@@ -270,8 +270,6 @@ function openTaskModal(taskId) {
         if (detail.failed > detail.fails.length) {
           nodes.push(h('p', { class: 'muted small', text: `还有 ${detail.failed - detail.fails.length} 项未显示（完整明细可在“设置 → 关于 → 导出日志”查看）` }));
         }
-      } else if (!task.stopped) {
-        nodes.push(h('p', { style: 'margin:0 0 6px' }, '全部操作已完成。'));
       }
       if (detail.skippedTotal) {
         nodes.push(h('details', { style: 'margin-top:10px' },
@@ -330,7 +328,7 @@ VIEWS.tasks = async (view) => {
   view.append(
     h('div', { class: 'panel' },
       h('div', { class: 'row' }, h('h2', { style: 'margin:0', text: '任务队列' }), headInfo, h('span', { class: 'spacer' }), refreshBtn),
-      h('p', { class: 'desc', style: 'margin:8px 0 0', text: '批量整理、删除、去重与撤销任务会在这里按提交顺序一个一个执行。执行时可以把窗口“放到后台”或关掉，任务不会停；点“调出”可随时打开进度或结果窗口。任务队列保存在本次软件运行期间，退出软件前请确认队列已执行完。' })),
+      h('p', { class: 'desc', style: 'margin:8px 0 0', text: '任务按提交顺序执行。关闭窗口不会中断任务，可随时调出；退出软件前请确认队列已执行完。' })),
     listHost);
 
   function renderList() {

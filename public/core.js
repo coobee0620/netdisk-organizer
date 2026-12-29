@@ -15,7 +15,7 @@ const S = {
   autoTimer: null,
 };
 
-const VIEW_TITLES = { home: '首页', organize: '整理', tasks: '任务队列', files: '文件', settings: '设置' };
+const VIEW_TITLES = { home: '概览', organize: '整理', tasks: '任务队列', files: '文件', settings: '设置' };
 const VIEWS = {};
 
 // ---------- DOM 辅助 ----------
@@ -133,7 +133,7 @@ function confirmDialog(title, body, { okText = '确认', cancelText = '取消', 
       body,
       footer: [
         h('button', { class: 'btn', text: cancelText, onClick: () => { done(false); m.close(); } }),
-        h('button', { class: 'btn ' + (danger ? 'danger' : 'primary'), text: okText, onClick: () => { done(true); m.close(); } }),
+        h('button', { class: 'btn ' + (danger ? 'danger solid' : 'primary'), text: okText, onClick: () => { done(true); m.close(); } }),
       ],
       onClose: () => done(false),
     });
@@ -207,7 +207,7 @@ function renderStatus() {
     badge.textContent = '演示模式';
   } else if (st.token) {
     badge.className = 'status-chip ok';
-    badge.textContent = '已连接百度网盘';
+    badge.textContent = '已连接';
   } else {
     badge.className = 'status-chip off';
     badge.textContent = '未授权';
@@ -308,8 +308,8 @@ async function runPlan(ops, { allowTopLevel = false, title = '执行整理' } = 
   const ok = await confirmDialog(title,
     h('div', null,
       h('p', { style: 'margin:0 0 8px' }, `即将执行：${summary}。`),
-      h('p', { class: 'muted', style: 'margin:0' }, '确认后加入任务队列按顺序执行；执行时可将窗口放到后台继续浏览其他页面。'),
-      deletes.length ? h('p', { class: 'muted small', style: 'margin:8px 0 0' }, '删除的文件通常可以在百度网盘的回收站中找回，具体以网盘实际策略为准。') : null),
+      h('p', { class: 'muted', style: 'margin:0' }, '确认后按队列顺序执行，执行中可放到后台。'),
+      deletes.length ? h('p', { class: 'muted small', style: 'margin:8px 0 0' }, '删除的文件可在百度网盘回收站恢复。') : null),
     { okText: '开始执行', danger: deletes.length > 0 });
   if (!ok) return null;
 

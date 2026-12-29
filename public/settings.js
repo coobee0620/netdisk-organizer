@@ -81,7 +81,7 @@ VIEWS.settings = async (view) => {
     llmSave.disabled = false;
   });
   const advanced = h('details', { class: 'advanced' },
-    h('summary', null, icon('gear', 14), '高级设置（AppKey / 大模型）'),
+    h('summary', null, '高级设置（AppKey / 模型接口）'),
     h('div', { class: 'advanced-body' },
       h('div', { class: 'panel' }, h('h2', { text: '开放平台应用' }),
         h('div', { class: 'form-grid' },
@@ -108,10 +108,10 @@ VIEWS.settings = async (view) => {
 
   const versionText = cfg.version ? `v${cfg.version}` : '';
   const aboutPanel = h('div', { class: 'panel' },
-    h('div', { class: 'row' }, h('h2', { style: 'margin:0', text: '关于' }), h('span', { class: 'status-chip ok', text: `网盘整理 ${versionText}` }), h('span', { class: 'spacer' }),
+    h('div', { class: 'row' }, h('h2', { style: 'margin:0', text: '关于' }), h('span', { class: 'spacer' }),
       h('button', { class: 'btn small', onClick: exportOrganizeLogs }, icon('doc', 13), '导出日志'),
-      h('a', { class: 'btn small', href: 'https://github.com/coobee0620/netdisk-organizer/releases/latest', target: '_blank', text: '前往 GitHub 查看新版本' })),
-    h('p', { class: 'desc', text: '百度网盘文件整理工具：支持内容查重、空目录清理、按类型归类、文件批量管理与 AI 辅助整理。配置和令牌只保存在本机，不会上传。' }),
+      h('a', { class: 'btn small', href: 'https://github.com/coobee0620/netdisk-organizer/releases/latest', target: '_blank', text: '检查更新' })),
+    h('p', { class: 'desc', text: '配置与授权令牌仅保存在本机。' }),
     h('div', { class: 'kv' },
       h('span', { class: 'k', text: '当前版本' }), h('span', { class: 'v', text: versionText || '未知' }),
       h('span', { class: 'k', text: '数据目录' }), h('span', { class: 'v', text: cfg.dataDir || '-' }),

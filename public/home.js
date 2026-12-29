@@ -29,11 +29,11 @@ VIEWS.home = async (view) => {
   // 体检卡片
   const cards = h('div', { class: 'cards' });
   [
-    ['file', '文件总数', t.files.toLocaleString(), `${t.dirs.toLocaleString()} 个文件夹${a.mock ? ' · 演示数据' : ''}`],
-    ['archive', '总大小', fmtSize(t.bytes), `扫描于 ${fmtDate(a.scannedAt / 1000)}`],
-    ['copies', '重复占用', fmtSize(t.duplicateWasted), `${t.duplicateGroups} 组内容相同`],
-    ['folder-open', '空文件夹', String(t.emptyDirs), '可一次性清理'],
-  ].forEach(([ic, k, v, s]) => cards.append(h('div', { class: 'card' }, h('div', { class: 'k' }, icon(ic, 13), k), h('div', { class: 'v', text: v }), h('div', { class: 's', text: s }))));
+    ['文件总数', t.files.toLocaleString(), `${t.dirs.toLocaleString()} 个文件夹${a.mock ? ' · 演示数据' : ''}`],
+    ['占用空间', fmtSize(t.bytes), `扫描于 ${fmtDate(a.scannedAt / 1000)}`],
+    ['重复占用', fmtSize(t.duplicateWasted), `${t.duplicateGroups} 组内容相同`],
+    ['空文件夹', String(t.emptyDirs), '可清理'],
+  ].forEach(([k, v, s]) => cards.append(h('div', { class: 'card' }, h('div', { class: 'k', text: k }), h('div', { class: 'v', text: v }), h('div', { class: 's', text: s }))));
   view.append(cards);
 
   // 容量
@@ -49,15 +49,14 @@ VIEWS.home = async (view) => {
   // 一键建议（问题：概览只跳转不行动 → 每条建议直达对应整理目标）
   const go = (goal) => { S.organizeGoal = goal; showView('organize'); };
   const sug = h('div', { class: 'suggest' });
-  const row = (ic, tone, text, sub, btnText, goal) => sug.append(h('div', { class: 'suggest-row' },
-    h('span', { class: 'suggest-ic ' + tone }, icon(ic, 15)),
-    h('div', { class: 'txt' }, text, sub ? h('div', { class: 'sub', text: sub }) : null),
-    h('button', { class: 'btn small', onClick: () => go(goal) }, btnText, icon('chevron-right', 12))));
-  if (t.duplicateWasted > 0) row('copies', 'red', `${t.duplicateGroups} 组内容相同的文件`, `去重可释放约 ${fmtSize(t.duplicateWasted)}`, '去重', 'dedupe');
-  if (t.emptyDirs > 0) row('folder-open', 'orange', `${t.emptyDirs} 个空文件夹`, '可以一次性删除', '清理', 'dedupe');
-  if (t.rootFiles > 10) row('inbox', 'blue', `根目录散落 ${t.rootFiles} 个文件`, '建议按类型归类', '归类', 'categorize');
-  row('sparkle', 'blue', '让 AI 帮你制定整理方案', '描述你的需求，自动生成并预览', '智能整理', 'ai');
-  view.append(h('div', { class: 'panel' }, h('h2', { text: '建议的整理动作' }), sug));
+  const row = (text, sub, btnText, goal) => sug.append(h('div', { class: 'suggest-row' },
+    h('div', { class: 'txt' }, text, sub ? h('span', { class: 'sub', style: 'margin-left:10px', text: sub }) : null),
+    h('button', { class: 'btn small', text: btnText, onClick: () => go(goal) })));
+  if (t.duplicateWasted > 0) row(`${t.duplicateGroups} 组内容相同的文件`, `去重约释放 ${fmtSize(t.duplicateWasted)}`, '去重', 'dedupe');
+  if (t.emptyDirs > 0) row(`${t.emptyDirs} 个空文件夹`, '可直接删除', '清理', 'dedupe');
+  if (t.rootFiles > 10) row(`根目录有 ${t.rootFiles} 个散落文件`, '可按类型归类', '归类', 'categorize');
+  row('生成自定义整理方案', '选择模板或写一句要求', '查看', 'ai');
+  view.append(h('div', { class: 'panel' }, h('h2', { text: '整理建议' }), sug));
 
   // 空间分析（折叠进首页，减少独立入口）
   const max = Math.max(1, ...a.topFolders.map((d) => d.size));
@@ -70,7 +69,7 @@ VIEWS.home = async (view) => {
     h('div', { class: 'val', text: fmtSize(d.size) }))));
   const catHost = h('div', { style: 'margin-top:12px' });
   a.byCategory.forEach((c) => catHost.append(h('div', { class: 'hbar' },
-    h('div', { class: 'lbl' }, icon(LABEL_ICONS[c.label] || 'file', 13), ' ', c.label),
+    h('div', { class: 'lbl', text: c.label }),
     h('div', { class: 'track' }, h('div', { class: 'fill alt', style: `width:${(c.size / catMax) * 100}%` })),
     h('div', { class: 'val', text: `${fmtSize(c.size)} · ${c.count} 个` }))));
   spacePanel.append(h('div', { class: 'space-cols' }, h('div', null, h('div', { class: 'small muted', style: 'margin-bottom:6px', text: '顶层文件夹' }), topHost), h('div', null, h('div', { class: 'small muted', style: 'margin-bottom:6px', text: '按类型' }), catHost)));

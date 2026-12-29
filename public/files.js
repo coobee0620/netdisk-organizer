@@ -224,7 +224,7 @@ VIEWS.files = async (view) => {
           th('mtime', '修改时间', 'num'))),
         tableBody),
       moreBtn,
-      h('p', { class: 'desc', style: 'padding:0 18px 14px;margin:0' }, '点击文件夹名进入；顶部可全局搜索；勾选后可批量移动、重命名或删除。大目录由服务端分页，点“加载更多”继续。')),
+      h('p', { class: 'muted small', style: 'padding:10px 16px;margin:0' }, '点文件夹名进入；可全局搜索；跨页或筛选后已勾选的项目会保留。')),
   );
   nav(S.cwd);
 
