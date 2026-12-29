@@ -10,7 +10,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const { spawn } = require('node:child_process');
-const { BaiduClient, BaiduApiError, classify, extOf, TRANSIENT_ERRNOS, isRetryableErrno, describeErrno } = require('./baidu');
+const { BaiduClient, BaiduApiError, classify, extOf, TRANSIENT_ERRNOS, GATEWAY_ERRNOS, isRetryableErrno, describeErrno, TASK_UNCONFIRMED_ERRNO } = require('./baidu');
 const { MockClient } = require('./mock');
 const auth = require('./auth');
 const { AutomationEngine } = require('./automation');
@@ -520,6 +520,43 @@ function validatePath(p) {
   return p.replace(/\/$/, '') || '/';
 }
 
+/** 删除超时/网关 5xx 后的真实存在性核实：按父目录分组列目录，已不存在（或父目录本身已不存在）的判定为已删除。 */
+async function verifyGoneOnBaidu(client, paths, retryBaseMs = 1500) {
+  const gone = new Set();
+  const present = new Set();
+  const byParent = new Map();
+  for (const p of paths) {
+    const par = parentOfPath(p);
+    if (!byParent.has(par)) byParent.set(par, []);
+    byParent.get(par).push(p);
+  }
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const dirs = [...byParent.keys()];
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < dirs.length) {
+      const dir = dirs[cursor++];
+      const list = byParent.get(dir);
+      let items = null, parentGone = false, failed = false;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try { items = await client.listAll(dir); break; }
+        catch (e) {
+          const eno = Number(e && (e.errno ?? e.error_code));
+          if (eno === -9 || eno === -3) { parentGone = true; break; }
+          if (isRetryableErrno(eno) || !(e instanceof BaiduApiError)) { await sleep(retryBaseMs * (attempt + 1)); continue; }
+          failed = true; break;
+        }
+      }
+      if (failed || (!items && !parentGone)) continue; // 目录读取失败无法确认，不误判为成功也不误报已重删
+      if (parentGone) { for (const p of list) gone.add(p); continue; }
+      const existing = new Set(items.map((x) => x.path));
+      for (const p of list) { if (existing.has(p)) present.add(p); else gone.add(p); }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, dirs.length) }, worker));
+  return { gone, present };
+}
+
 async function execute(ops, { allowTopLevel = false, title = '整理', record = true, job = null, shouldStop = null } = {}) {
   if (!Array.isArray(ops) || !ops.length) throw new Error('没有可执行的操作');
   const { client } = getClient();
@@ -527,20 +564,27 @@ async function execute(ops, { allowTopLevel = false, title = '整理', record = 
   const allowed = token && Array.isArray(token.authorizedPaths) ? token.authorizedPaths : null;
   const results = [];
   let stopped = false;
+  let verifiedCount = 0;
+  const retryBaseMs = Number(process.env.NETDISK_RETRY_BASE_MS) > 0 ? Number(process.env.NETDISK_RETRY_BASE_MS) : 1500;
   const batchRetryable = (e) => (e instanceof BaiduApiError && isRetryableErrno(e.errno)) || !(e instanceof BaiduApiError);
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  /** 整批请求：遇到频控/任务冲突/网络抖动时退避重试，绝不静默丢弃。 */
-  async function requestBatch(opType, payload) {
-    for (let attempt = 0; attempt <= 4; attempt++) {
+  /**
+   * 整批请求：遇到频控/任务冲突/网络抖动时退避重试。
+   * 实测 async=1 自适应模式在同步执行较大删除批次时会撞网关 HTTP 504（后台仍在继续删），
+   * 重试（尤其首次重试起）改用 async=2 强制异步，约 0.5s 返回 taskid，避免再次卡在同步网关超时。
+   */
+  async function requestBatch(opType, payload, { forceAsync = false, retries = null } = {}) {
+    for (let attempt = 0; ; attempt++) {
       try {
-        return await client.filemanager(opType, payload);
+        return await client.filemanager(opType, payload, { asyncMode: forceAsync || attempt > 0 ? 2 : 1 });
       } catch (e) {
-        if (batchRetryable(e) && attempt < 4) { await sleep(1500 * (attempt + 1)); continue; }
+        const gw = e instanceof BaiduApiError && GATEWAY_ERRNOS.includes(Number(e.errno));
+        const maxAttempts = retries != null ? retries : gw ? 2 : 4;
+        if (batchRetryable(e) && attempt < maxAttempts) { await sleep(retryBaseMs * (attempt + 1)); continue; }
         return { error: e };
       }
     }
-    return { error: new Error('批量请求未返回结果') };
   }
 
   function fillSlots(slots, batchOps, indices, res, infoByPos) {
@@ -552,14 +596,17 @@ async function execute(ops, { allowTopLevel = false, title = '整理', record = 
       // 删除的幂等语义：逐项返回文件已不存在（-9/-3），目标状态已达成，视为成功并同步清理快照。
       const idempotentDelete = !res.error && !!r && opObj.type === 'delete' && (errno === -9 || errno === -3);
       if (res.error) {
-        slots[sIdx] = { op: opObj, ok: false, errno: res.error.errno, message: res.error.message };
+        slots[sIdx] = { op: opObj, ok: false, errno: res.error.errno, message: res.error.message, batchError: true };
       } else if (r && (errno === 0 || idempotentDelete)) {
         slots[sIdx] = { op: opObj, ok: true, errno: 0, message: '' };
       } else {
-        slots[sIdx] = { op: opObj, ok: false, errno: r ? errno : -1001, message: r ? describeErrno(errno) : describeErrno(-1001) };
+        slots[sIdx] = { op: opObj, ok: false, errno: r ? errno : TASK_UNCONFIRMED_ERRNO, message: r ? describeErrno(errno) : describeErrno(TASK_UNCONFIRMED_ERRNO) };
       }
     }
   }
+
+  // 删除失败中“结果不确定”的错误码：网络/网关超时、未确认异步结果、info 缺项；不含 -7 权限、非法文件名等确定性逻辑错误。
+  const isUncertainDeleteErrno = (errno) => errno == null || errno === TASK_UNCONFIRMED_ERRNO || errno === -1 || isRetryableErrno(errno);
 
   try {
     // 先建目录，再按顺序执行其余操作
@@ -591,13 +638,41 @@ async function execute(ops, { allowTopLevel = false, title = '整理', record = 
             const res = await requestBatch(op.type, payload);
             fillSlots(slots, batch, validIdx, res, res.info);
             // 单项级瞬时错误（info[i].errno 为 31034/12/111 等）：只重试仍失败的子集，不重复已成功项。
-            let pending = validIdx.filter((s) => slots[s] && !slots[s].ok && isRetryableErrno(slots[s].errno));
+            // 整批抛错的批次已在 requestBatch 内退避重试过，不进入这里二次放大重试次数。
+            let pending = validIdx.filter((s) => slots[s] && !slots[s].ok && !slots[s].batchError && isRetryableErrno(slots[s].errno));
             for (let round = 1; round <= 3 && pending.length; round++) {
-              await sleep(1500 * round);
+              await sleep(retryBaseMs * round);
               const pl = pending.map((s) => payloadsBySlot.get(s));
-              const r2 = await requestBatch(op.type, pl);
+              const r2 = await requestBatch(op.type, pl, { forceAsync: true, retries: 0 });
               fillSlots(slots, batch, pending, r2, r2.info);
-              pending = pending.filter((s) => slots[s] && !slots[s].ok && isRetryableErrno(slots[s].errno));
+              pending = pending.filter((s) => slots[s] && !slots[s].ok && !slots[s].batchError && isRetryableErrno(slots[s].errno));
+            }
+
+            // 删除结果核实：HTTP 504/超时后百度后台常常已把文件删掉（实测用户 50 个“504 失败”项实际已全部删除）。
+            // 对不确定失败的项直接查网盘确认：已不存在则判成功并清理本地快照；确认仍存在的用强制异步小批再删一次后复核。
+            if (op.type === 'delete') {
+              const uncertainSlots = () => validIdx.filter((s) => slots[s] && !slots[s].ok && isUncertainDeleteErrno(slots[s].errno));
+              const markGone = (goneSet) => {
+                for (const s of uncertainSlots()) {
+                  if (goneSet.has(slots[s].op.path)) { slots[s] = { op: slots[s].op, ok: true, errno: 0, message: '', verified: true }; verifiedCount++; }
+                }
+              };
+              const firstIdx = uncertainSlots();
+              if (firstIdx.length) {
+                const v1 = await verifyGoneOnBaidu(client, firstIdx.map((s) => slots[s].op.path), retryBaseMs);
+                markGone(v1.gone);
+                const stillThere = firstIdx.filter((s) => !slots[s].ok && v1.present.has(slots[s].op.path));
+                for (let k = 0; k < stillThere.length; k += 20) {
+                  const sub = stillThere.slice(k, k + 20);
+                  const r2 = await requestBatch('delete', sub.map((s) => payloadsBySlot.get(s)), { forceAsync: true, retries: 2 });
+                  if (!r2.error) fillSlots(slots, batch, sub, r2, r2.info);
+                }
+                const left = uncertainSlots();
+                if (left.length) {
+                  const v2 = await verifyGoneOnBaidu(client, left.map((s) => slots[s].op.path), retryBaseMs);
+                  markGone(v2.gone);
+                }
+              }
             }
           }
           for (let j = 0; j < batch.length; j++) results.push(slots[j] || { op: batch[j], ok: false, errno: -1, message: '未执行' });
@@ -627,7 +702,7 @@ async function execute(ops, { allowTopLevel = false, title = '整理', record = 
     batchId = batch ? batch.id : null;
   }
   writeExecuteLog(title, !!client.isMock, ok, failed, results);
-  return { ok, failed, results, mock: !!client.isMock, batchId, stopped };
+  return { ok, failed, results, mock: !!client.isMock, batchId, stopped, verified: verifiedCount };
 }
 
 /** 把手动执行（去重/批量删除/移动等）的失败明细持久化到日志，便于事后核查真实失败原因。 */
@@ -759,6 +834,7 @@ function publicTask(t) {
     createdAt: t.createdAt, startedAt: t.startedAt, finishedAt: t.finishedAt,
     stopRequested: t.stopRequested, stopped: !!(t.result && t.result.stopped),
     canUndo: t.kind === 'execute' && !!t.result && !!t.result.batchId && t.result.ok > 0,
+    canRetry: t.kind === 'execute' && !!t.result && t.result.failed > 0 && t.status !== 'queued' && t.status !== 'running',
     batchId: t.kind === 'execute' && t.result ? t.result.batchId : null,
     error: t.error,
   };
@@ -784,7 +860,7 @@ function taskDetail(t) {
   const skipped = t.result.skipped || [];
   base.detail = {
     ok: t.result.ok, failed: t.result.failed, total: t.total, done: t.done,
-    batchId: t.result.batchId || null, stopped: !!t.result.stopped,
+    batchId: t.result.batchId || null, stopped: !!t.result.stopped, verified: t.result.verified || 0,
     reasons: [...reasons.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8).map(([reason, count]) => ({ reason, count })),
     fails: fails.slice(0, 200).map((x) => ({ path: x.op && x.op.path, message: x.message || '操作失败' })),
     skippedTotal: skipped.length,
@@ -1211,6 +1287,18 @@ async function handleApi(req, res, url) {
         return json(res, 400, { error: '任务已结束，无法取消' });
       }
       return json(res, 200, { ok: true, task: publicTask(t) });
+    }
+    if (p.startsWith('/api/tasks/') && p.endsWith('/retry') && method === 'POST') {
+      const id = decodeURIComponent(p.slice('/api/tasks/'.length, -'/retry'.length));
+      const t = taskList.find((x) => x.id === id);
+      if (!t) return json(res, 404, { error: '任务不存在或记录已过期' });
+      if (t.kind !== 'execute' || !t.result || !t.result.failed || t.status === 'queued' || t.status === 'running') {
+        return json(res, 400, { error: '该任务没有可重试的失败项或仍在执行中' });
+      }
+      const failedOps = (t.result.results || []).filter((r) => !r.ok && r.op).map((r) => r.op);
+      if (!failedOps.length) return json(res, 400, { error: '没有可重试的失败项' });
+      const nt = enqueueExecuteTask({ title: `${t.title} · 重试 ${failedOps.length} 项`, ops: failedOps, allowTopLevel: !!t.allowTopLevel });
+      return json(res, 202, { taskId: nt.id, task: publicTask(nt) });
     }
 
     if (p === '/api/execute' && method === 'POST') {

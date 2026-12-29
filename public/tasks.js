@@ -134,6 +134,10 @@ function enqueueUndoForBatch(batchId) {
   return api('/api/tasks', { method: 'POST', body: JSON.stringify({ type: 'undo', batchId }) });
 }
 
+async function retryFailedTask(taskId) {
+  return api(`/api/tasks/${encodeURIComponent(taskId)}/retry`, { method: 'POST' });
+}
+
 function openTaskModal(taskId) {
   if (taskUi.modalApi && taskUi.modalApi.isOpen()) taskUi.modalApi.close(true);
 
@@ -263,6 +267,9 @@ function openTaskModal(taskId) {
       if (task.stopped) {
         nodes.push(h('p', { class: 'small', style: 'margin:0 0 8px;color:var(--orange)' }, '已按你的要求完成当前批次后提前停止，未执行的剩余项未做任何改动。'));
       }
+      if (detail.verified > 0) {
+        nodes.push(h('p', { class: 'muted small', style: 'margin:0 0 8px', text: `其中 ${detail.verified} 项接口响应超时，已核实文件在网盘中删除成功。` }));
+      }
       if (detail.failed) {
         nodes.push(h('p', { class: 'muted small', style: 'margin:0 0 6px', text: '以下条目需要留意：' }));
         nodes.push(h('div', { class: 'failure-summary' }, detail.reasons.map((r) => h('div', { class: 'failure-reason' }, h('b', { text: `${r.count} 项` }), h('span', { text: r.reason })))));
@@ -299,6 +306,22 @@ function openTaskModal(taskId) {
         }
       } });
       footerBtns.push(ub);
+    }
+    if (task.canRetry && detail && detail.failed > 0) {
+      const rb = h('button', { class: 'btn', text: `重试失败项（${detail.failed}）`, onClick: async () => {
+        rb.disabled = true; rb.textContent = '正在加入队列…';
+        try {
+          const r = await retryFailedTask(task.id);
+          S.analysis = null;
+          await refreshTaskCenter({ notify: false });
+          openTaskModal(r.taskId);
+          toast('失败项已重新加入任务队列', 'success');
+        } catch (e) {
+          toast(e.message, 'error');
+          rb.disabled = false; rb.textContent = `重试失败项（${detail.failed}）`;
+        }
+      } });
+      footerBtns.push(rb);
     }
     footerBtns.push(h('button', { class: 'btn primary', text: '完成', onClick: () => m.close() }));
     footEl.replaceChildren(...footerBtns);
@@ -355,6 +378,13 @@ VIEWS.tasks = async (view) => {
         }
       } else {
         buttons.push(h('button', { class: 'btn small', text: t.status === 'cancelled' ? '查看' : '查看结果', onClick: () => openTaskModal(t.id) }));
+        if (t.canRetry && t.failed > 0) {
+          buttons.push(h('button', { class: 'btn small', text: `重试失败（${t.failed}）`, onClick: async (e) => {
+            const b = e.currentTarget; b.disabled = true;
+            try { await retryFailedTask(t.id); await refreshTaskCenter({ notify: false }); toast('失败项已重新加入任务队列', 'success'); }
+            catch (err) { toast(err.message, 'error'); b.disabled = false; }
+          } }));
+        }
       }
       return h('div', { class: 'task-row' },
         h('div', { style: 'flex:1;min-width:240px' },

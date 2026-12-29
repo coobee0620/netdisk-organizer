@@ -23,10 +23,13 @@ class BaiduApiError extends Error {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // 官方公共错误码（2026-12 核对）+ 实测：31034 命中接口频控、20003 应用接口限流、12/-33/20012 频控或限流。
 const TRANSIENT_ERRNOS = [12, -33, 20003, 20012, 31034];
+// HTTP 网关 502/503/504：实测 async=1 同步批次超时时返回 nginx HTML（非 JSON），errno 取 HTTP 状态码。
+// 后台往往仍在继续删除，因此必须可重试，且删除失败后需再核实文件是否实际已不存在。
+const GATEWAY_ERRNOS = [502, 503, 504];
 // 111 是“有其他异步任务正在执行”，不是令牌失效，退避后重试即可。
-const RETRYABLE_ERRNOS = [...TRANSIENT_ERRNOS, 111];
+const RETRYABLE_ERRNOS = [...TRANSIENT_ERRNOS, 111, ...GATEWAY_ERRNOS];
 const TOKEN_ERRNOS = [110, -6, 20016, 20017, 31045, 20040];
-// 异步任务超时未确认（非百度官方码，本地约定）：不自动重试整批，避免重复移动/覆盖。
+// 异步任务超时未确认（非百度官方码，本地约定）：move/rename 不自动重试整批；delete 会核实网盘实际是否已删除。
 const TASK_UNCONFIRMED_ERRNO = -1001;
 
 function isRetryableErrno(errno) {
@@ -37,10 +40,12 @@ function describeErrno(errno) {
   const map = {
     '-3': '文件或目录不存在', '-9': '文件或目录不存在', '-8': '目标已存在同名文件', '-7': '文件名非法或无权访问',
     '-6': '身份验证失败或无权访问', '-33': '操作失败，请稍后重试', '2': '参数错误', '12': '操作过于频繁，请稍后重试',
-    '111': '有其他任务正在执行，请稍后重试', '20003': '应用接口触发限流，请稍后重试', '20012': '访问次数超限，触发限流',
+    '111': '有其他任务正在执行，请稍后重试', '502': '网盘服务器繁忙（HTTP 502），请稍后重试',
+    '503': '网盘服务暂不可用（HTTP 503），请稍后重试', '504': '网盘服务器响应超时（HTTP 504）',
+    '20003': '应用接口触发限流，请稍后重试', '20012': '访问次数超限，触发限流',
     '20013': '应用无接口权限', '20020': '路径不在授权访问范围内', '20022': '路径参数格式不正确',
     '31034': '操作过于频繁（命中接口频控），请稍后重试', '31062': '文件名无效',
-    '-1001': '异步任务仍在后台执行，结果暂未确认（请稍后刷新网盘查看，不要重复提交）',
+    '-1001': '操作结果暂未确认',
   };
   return map[String(errno)] || `百度接口返回错误 ${errno}`;
 }
@@ -155,7 +160,10 @@ class BaiduClient {
     try {
       json = JSON.parse(text);
     } catch {
-      throw new BaiduApiError(`百度接口返回了非 JSON 内容（HTTP ${res.status}）`, res.status, { text: text.slice(0, 200) });
+      const msg = GATEWAY_ERRNOS.includes(res.status)
+        ? `网盘服务器繁忙或响应超时（HTTP ${res.status}）`
+        : `百度接口返回了非 JSON 内容（HTTP ${res.status}）`;
+      throw new BaiduApiError(msg, res.status, { text: text.slice(0, 200) });
     }
     const code = typeof json.errno === 'number' ? json.errno : typeof json.error_code === 'number' ? json.error_code : res.status === 200 ? (json.errno === undefined ? 0 : Number(json.errno)) : res.status;
     if (code !== 0) {
@@ -248,38 +256,56 @@ class BaiduClient {
       allowPartialInfo: true,
     });
     if (json.taskid) {
-      const info = await this._waitTask(json.taskid, filelist);
+      const info = await this._waitTask(json.taskid, filelist, opera);
       return { info, taskid: json.taskid, raw: json };
     }
     return { info: alignInfo(filelist, json.info), taskid: null, raw: json };
   }
 
   /**
-   * 查询 filemanager 异步任务。实测（2026-12-28）：
-   *  - /rest/2.0/xpan/file?method=taskquery 恒返回 HTTP 500 error_code=31296；
-   *  - 正确地址为 /share/taskquery（支持 OAuth access_token），返回 { errno:0, status, task_errno, list }；
-   *  - status='success' 时 list 为完成明细（from/to）；status='failed' 且 list 非空时 list 只列失败项（from + error_code），
-   *    不在 list 中的请求项实际已成功（已实测验证）。
+   * 查询 filemanager 异步任务。实测（2026-12-28、2026-12-30 真实接口验证）：
+   *  - 正确地址为 /share/taskquery，返回 { errno:0, status, task_errno, list, total }；
+   *  - list 有最多 5 条的硬上限（page/num/start/limit 等分页参数均被忽略）；
+   *  - move/rename：status='success' 时 list 为完成明细（含 from/to），未列出视为成功；
+   *    status='failed' 时 list 只列失败项（from + error_code），不在 list 中的请求项实际已成功；
+   *  - delete：即便全部未删成功也返回 status='success'！list 用 path 列「成功项」（不含 from/error_code），
+   *    total 为成功条数；total < 请求数时未在 list 中出现的项无法仅凭 taskquery 判定，标 -1001 交由上层核实网盘实际存在性。
    */
-  async _waitTask(taskid, filelist) {
+  async _waitTask(taskid, filelist, opera) {
     const unconfirmed = () => filelist.map((it) => ({ errno: TASK_UNCONFIRMED_ERRNO, path: sourcePathOf(it) }));
+    let pollErrors = 0;
     for (let i = 0; i < 90; i++) {
       const delay = this.taskPollMs != null ? this.taskPollMs : i < 5 ? 1000 : i < 20 ? 2000 : 3000;
-      await sleep(delay);
+      if (delay > 0) await sleep(delay);
       let json;
       try {
         json = await this._call('/share/taskquery', {
           query: { taskid, clienttype: 0, web: 1, access_token: this.accessToken },
         });
       } catch (e) {
-        // 频控、令牌刷新失败外的瞬时抖动、网络超时都不放弃轮询，继续下一轮查询。
-        if (!(e instanceof BaiduApiError) || isRetryableErrno(e.errno) || e.errno === 31296) continue;
-        return unconfirmed();
+        // 网络抖动、网关 502/503/504、频控等不立刻放弃轮询；连续异常超过 12 次或确认令牌失效才退出。
+        if (e instanceof BaiduApiError && TOKEN_ERRNOS.includes(e.errno)) return unconfirmed();
+        if (++pollErrors > 12) return unconfirmed();
+        continue;
       }
+      pollErrors = 0;
       const status = json.status || '';
       const list = Array.isArray(json.list) ? json.list : [];
+      const keyOf = (e) => (e && (e.from || e.path)) || null;
       if (status === 'success') {
-        const byFrom = new Map(list.map((e) => [e.from, Number(e.error_code ?? e.errno ?? 0) || 0]));
+        if (opera === 'delete') {
+          const total = Number(json.total);
+          const totalKnown = json.total !== undefined && json.total !== null && Number.isFinite(total);
+          if ((totalKnown && total >= filelist.length) || (!totalKnown && list.length >= filelist.length)) {
+            return filelist.map((it) => ({ errno: 0, path: sourcePathOf(it) }));
+          }
+          const okPaths = new Set(list.map(keyOf).filter(Boolean));
+          return filelist.map((it) => {
+            const p = sourcePathOf(it);
+            return { errno: okPaths.has(p) ? 0 : TASK_UNCONFIRMED_ERRNO, path: p };
+          });
+        }
+        const byFrom = new Map(list.map((e) => [keyOf(e), Number(e.error_code ?? e.errno ?? 0) || 0]));
         return filelist.map((it) => { const p = sourcePathOf(it); return { errno: byFrom.get(p) ?? 0, path: p }; });
       }
       if (status === 'failed') {
@@ -291,7 +317,7 @@ class BaiduClient {
         const failMap = new Map();
         for (const e of list) {
           const ec = Number(e.error_code ?? e.errno ?? 0);
-          if (ec) failMap.set(e.from, ec);
+          if (ec && keyOf(e)) failMap.set(keyOf(e), ec);
         }
         return filelist.map((it) => { const p = sourcePathOf(it); return { errno: failMap.get(p) ?? 0, path: p }; });
       }
@@ -354,6 +380,6 @@ function normalizeEntry(raw) {
 
 module.exports = {
   BaiduClient, BaiduApiError, classify, extOf, CATEGORY_NAMES,
-  TRANSIENT_ERRNOS, isRetryableErrno, describeErrno, alignInfo, sourcePathOf,
+  TRANSIENT_ERRNOS, GATEWAY_ERRNOS, isRetryableErrno, describeErrno, alignInfo, sourcePathOf,
   TASK_UNCONFIRMED_ERRNO,
 };
