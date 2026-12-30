@@ -23,6 +23,15 @@ const APP_VERSION = require('../package.json').version;
 const SNAPSHOT_FILE = path.join(auth.DATA_DIR, 'snapshot.json');
 const CONCURRENCY = 8;
 const BATCH = 50;
+// 去重详情一次返回的安全上限。真实 30 万文件网盘实测 1.7 万组 / 3.8 万行 / 约 10MB，
+// 一次返回即可处理完；上限只为防止极端网盘把内存撑爆，超出时前端仍会提示剩余组数。
+const DUP_MAX_GROUPS = 50000;
+const DUP_MAX_ROWS = 200000;
+const SAME_NAME_MAX_GROUPS = 2000;
+const SAME_NAME_MAX_ROWS = 20000;
+const SAME_NAME_MAX_PER_GROUP = 50;
+// 手动任务可能一次提交上万项操作（实测全量去重 2 万项约 3.6MB），请求体上限留足余量。
+const MAX_BODY_BYTES = 64 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // 客户端
@@ -113,9 +122,19 @@ function loadSnapshot() {
   invalidateAnalysis();
 }
 
+/**
+ * 快照序列化：落盘时丢弃 thumbs。
+ * thumbs 是百度签名的缩略图 URL（约 8 小时过期），在真实快照里占约 2/3 体积
+ * （实测 30 万文件快照 388MB 中占 211.9MB，整份落盘 2.2s → 0.6s）。
+ * 存下来的 URL 基本已经失效，前端加载失败会回退成类型图标，重新扫描后本会话内恢复缩略图。
+ */
+function serializeSnapshot(s) {
+  return JSON.stringify(s, (k, v) => (k === 'thumbs' ? undefined : v));
+}
+
 function saveSnapshot() {
   fs.mkdirSync(auth.DATA_DIR, { recursive: true });
-  fs.writeFileSync(SNAPSHOT_FILE + '.tmp', JSON.stringify(snapshot));
+  fs.writeFileSync(SNAPSHOT_FILE + '.tmp', serializeSnapshot(snapshot));
   fs.renameSync(SNAPSHOT_FILE + '.tmp', SNAPSHOT_FILE);
 }
 
@@ -370,6 +389,14 @@ function limitGroupFiles(groups, { maxGroups, maxRows, maxFilesPerGroup = Infini
   return { groups: out, truncated };
 }
 
+/**
+ * 去重详情只保留展示与勾选所需字段。带上 thumbs 等完整条目会让响应膨胀数倍
+ * （真实 30 万文件网盘实测：完整条目 69.6MB → 投影后约 10MB）。
+ */
+function slimEntry(f) {
+  return { path: f.path, name: f.name, isdir: !!f.isdir, size: f.size || 0, ctime: f.ctime || 0, mtime: f.mtime || 0, md5: f.md5 || '' };
+}
+
 function computeDuplicateDetails(writableOnly = false) {
   const files = writableOnly ? snapshot.files.filter((f) => isUnder(f.path, WORKSPACE_ROOT)) : snapshot.files;
   const dirs = writableOnly ? snapshot.dirs.filter((d) => isUnder(d.path, WORKSPACE_ROOT)) : snapshot.dirs;
@@ -388,7 +415,7 @@ function computeDuplicateDetails(writableOnly = false) {
   for (const g of byMd5.values()) {
     if (!Array.isArray(g)) continue;
     duplicatesTotal++;
-    duplicates.push({ key: g[0].md5, size: g[0].size, count: g.length, wasted: g[0].size * (g.length - 1), files: g });
+    duplicates.push({ key: g[0].md5, size: g[0].size, count: g.length, wasted: g[0].size * (g.length - 1), files: g.map(slimEntry) });
   }
   duplicates.sort((a, b) => b.wasted - a.wasted);
 
@@ -397,21 +424,23 @@ function computeDuplicateDetails(writableOnly = false) {
   for (const [name, g] of byName.entries()) {
     if (!Array.isArray(g)) continue;
     sameNameTotal++;
-    sameName.push({ name, count: g.length, files: g });
+    sameName.push({ name, count: g.length, files: g.map(slimEntry) });
   }
   sameName.sort((a, b) => b.count - a.count);
 
   // 重复组和同名组都可能非常大；按行数与组内数量限制，未返回的文件不会参与前端选择。
-  const duplicateLimit = limitGroupFiles(duplicates, { maxGroups: 500, maxRows: 5000 });
-  const sameNameLimit = limitGroupFiles(sameName, { maxGroups: 100, maxRows: 2000, maxFilesPerGroup: 50 });
+  const duplicateLimit = limitGroupFiles(duplicates, { maxGroups: DUP_MAX_GROUPS, maxRows: DUP_MAX_ROWS });
+  const sameNameLimit = limitGroupFiles(sameName, { maxGroups: SAME_NAME_MAX_GROUPS, maxRows: SAME_NAME_MAX_ROWS, maxFilesPerGroup: SAME_NAME_MAX_PER_GROUP });
   return {
     duplicates: duplicateLimit.groups,
     duplicatesTotal,
-    duplicatesTruncated: duplicatesTotal > 500 || duplicateLimit.truncated,
+    duplicatesTruncated: duplicateLimit.truncated,
+    duplicatesRemaining: Math.max(0, duplicatesTotal - duplicateLimit.groups.length),
     sameName: sameNameLimit.groups,
     sameNameTotal,
-    sameNameTruncated: sameNameTotal > 100 || sameNameLimit.truncated,
-    emptyDirs: dirs.filter((d) => !nonEmptyParents.has(d.path)),
+    sameNameTruncated: sameNameLimit.truncated,
+    sameNameRemaining: Math.max(0, sameNameTotal - sameNameLimit.groups.length),
+    emptyDirs: dirs.filter((d) => !nonEmptyParents.has(d.path)).map(slimEntry),
   };
 }
 
@@ -999,11 +1028,14 @@ function json(res, status, data) {
 }
 
 async function readBody(req) {
-  let data = '';
+  const chunks = [];
+  let size = 0;
   for await (const chunk of req) {
-    data += chunk;
-    if (data.length > 5 * 1024 * 1024) throw new Error('请求体过大');
+    size += chunk.length;
+    if (size > MAX_BODY_BYTES) throw new Error('请求体过大');
+    chunks.push(chunk);
   }
+  const data = Buffer.concat(chunks).toString('utf8');
   return data ? JSON.parse(data) : {};
 }
 
@@ -1385,7 +1417,7 @@ function isBusy() {
   return !!(manualJob.active || hasActiveQueueTasks() || scan.running || automation.running || automation.resolving);
 }
 
-module.exports = { startServer, createServer, isBusy, execute };
+module.exports = { startServer, createServer, isBusy, execute, serializeSnapshot, readBody };
 
 if (require.main === module) {
   const wantElectron = process.argv.includes('--electron') || process.env.ELECTRON === '1';

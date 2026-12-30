@@ -332,11 +332,23 @@ async function runPlan(ops, { allowTopLevel = false, title = '执行整理' } = 
   return waitForTaskResult(taskId);
 }
 
+// ---------- 视图就地重载 ----------
+// 任务完成并改动数据后，由当前视图自己重载（保留筛选、页签、保留策略等本地状态），
+// 用户不必手动切走再切回页面才看到整理后的列表。
+let currentViewReloader = null;
+function setViewReloader(fn) { currentViewReloader = fn; }
+async function reloadCurrentView() {
+  const fn = currentViewReloader;
+  if (!fn) return;
+  try { await fn(); } catch (e) { console.error('重载当前视图失败', e); }
+}
+
 // ---------- 导航 ----------
 function showView(name, force = false) {
   document.querySelectorAll('#nav button').forEach((b) => b.classList.toggle('active', b.dataset.view === name));
   S.view = name;
   $('#view-title').textContent = VIEW_TITLES[name] || '';
+  currentViewReloader = null;
   const root = $('#view');
   root.scrollTop = 0;
   root.classList.remove('view-fill');

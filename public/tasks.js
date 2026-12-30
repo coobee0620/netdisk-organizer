@@ -72,7 +72,7 @@ async function refreshTaskCenter({ notify = true } = {}) {
       for (const fn of ws) fn(res);
     }
   }
-  if (anyFinished) { S.analysis = null; refreshStatus(); }
+  if (anyFinished) { S.analysis = null; refreshStatus(); reloadCurrentView(); }
 
   renderTaskNavBadge();
   renderTaskDock();

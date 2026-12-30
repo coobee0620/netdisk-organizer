@@ -34,7 +34,7 @@ VIEWS.organize = async (view) => {
 
 // ---------- 去重 ----------
 async function renderDedupe(host) {
-  const a = await loadAnalysis(false, true, false);
+  let a = await loadAnalysis(false, true, false);
   if (!a) { host.append(noSnapshotInline()); return; }
   S.dupSel.clear();
   let keepStrategy = 'older';
@@ -103,21 +103,25 @@ async function renderDedupe(host) {
     update();
   });
 
-  const tabs = h('div', { class: 'pill-tabs' },
-    [['content', '内容重复', a.duplicatesTotal ?? a.duplicates.length], ['sameName', '同名文件', a.sameNameTotal ?? a.sameName.length], ['empty', '空文件夹', a.emptyDirs.length]].map(([k, t, n]) =>
-      h('button', { class: S.dupTab === k ? 'active' : '', onClick: (e) => {
-        S.dupTab = k; applyDefaults();
-        tabs.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b === e.currentTarget));
-        render();
-      } }, `${t} ${n}`)));
+  const tabs = h('div', { class: 'pill-tabs' });
+  const renderDupTabs = () => tabs.replaceChildren(...[['content', '内容重复', a.duplicatesTotal ?? a.duplicates.length], ['sameName', '同名文件', a.sameNameTotal ?? a.sameName.length], ['empty', '空文件夹', a.emptyDirs.length]].map(([k, t, n]) =>
+    h('button', { class: S.dupTab === k ? 'active' : '', onClick: () => { S.dupTab = k; applyDefaults(); renderDupTabs(); render(); } }, `${t} ${n}`)));
+  renderDupTabs();
 
   const clearSelBtn = h('button', { class: 'btn small', text: '取消全选', title: '清空当前标签页的全部勾选（包括筛选未显示的项）', onClick: () => { S.dupSel.clear(); update(); } });
   const defaultSelBtn = h('button', { class: 'btn small ghost', text: '恢复默认勾选', onClick: () => { applyDefaults(); update(); } });
 
+  const intro = h('div', { class: 'panel dedupe-intro' });
+  // replaceChildren 不会像 h() 那样过滤 null，必须先过滤，否则说明面板会出现字面量 "null"
+  const renderIntro = () => intro.replaceChildren(...[
+    h('h2', { text: '去重与清理' }),
+    h('p', { class: 'desc', text: '内容重复按哈希判定；同名文件内容可能不同，请核对后再删。删除后可在网盘回收站恢复。' }),
+    a.duplicatesRemaining > 0 ? h('p', { class: 'desc', text: `重复较多，本次载入 ${a.duplicates.length} / ${a.duplicatesTotal} 组；处理完当前批次后再进入本页继续。未载入的文件不会被选中或删除。` }) : null,
+    a.sameNameRemaining > 0 ? h('p', { class: 'desc', text: `同名文件较多，本次载入 ${a.sameName.length} / ${a.sameNameTotal} 组，需要逐组核对后再删。` }) : null,
+  ].filter(Boolean));
+  renderIntro();
   host.append(
-    h('div', { class: 'panel dedupe-intro' }, h('h2', { text: '去重与清理' }),
-      h('p', { class: 'desc', text: '内容重复按哈希判定；同名文件内容可能不同，请核对后再删。删除后可在网盘回收站恢复。' }),
-      a.duplicatesTruncated ? h('p', { class: 'desc', text: '重复较多，分批显示；处理后再进入本页继续。未显示的文件不会被选中或删除。' }) : null),
+    intro,
     h('div', { class: 'panel dedupe-panel' },
       h('div', { class: 'row wrap', style: 'margin-bottom:10px' }, tabs, h('span', { class: 'spacer' }), summary),
       h('div', { class: 'row wrap', style: 'margin-bottom:10px' }, h('label', { class: 'check small' }, '保留策略', keepSel), defaultSelBtn, addProtBtn, protChips),
@@ -155,6 +159,11 @@ async function renderDedupe(host) {
 
   let selInfo = new Map();
   let currentVisibleGroupCount = 0;
+  // 分批渲染状态：visGroups 是筛选后的全部分组，renderedGroups 是已插入 DOM 的组数
+  const GROUP_PAGE = 50;
+  let visGroups = [];
+  let renderedGroups = 0;
+  let moreHint = null;
   function fileRows(files, keeperPath) {
     const sorted = [...files].sort(stratSort);
     return sorted.map((f) => {
@@ -178,6 +187,9 @@ async function renderDedupe(host) {
     body.replaceChildren();
     rowRefs = [];
     visibleCheckable = [];
+    visGroups = [];
+    renderedGroups = 0;
+    moreHint = null;
     const q = filterInput.value.trim().toLowerCase();
     const groups = currentGroups();
 
@@ -206,14 +218,22 @@ async function renderDedupe(host) {
     const isContent = S.dupTab === 'content';
     selInfo = new Map();
     for (const g of groups) for (const f of g.files) selInfo.set(f.path, f);
-    const visGroups = groups
+    visGroups = groups
       .map((g) => ({ ...g, viewFiles: q ? g.files.filter((f) => (f.name || '').toLowerCase().includes(q) || f.path.toLowerCase().includes(q)) : g.files }))
       .filter((g) => g.viewFiles.length);
     currentVisibleGroupCount = visGroups.length;
     if (!groups.length) { body.append(h('div', { class: 'empty' }, icon('check-circle', 18), isContent ? ' 没有内容重复的文件' : ' 没有同名文件')); return update(); }
     if (!visGroups.length) { body.append(h('div', { class: 'empty', text: '没有符合筛选条件的分组' })); return update(); }
+    appendMoreGroups();
+  }
 
-    for (const g of visGroups) {
+  // 分组可能有上万组（真实网盘实测 1.7 万组）：DOM 分批渲染，滚到底部继续加载，避免一次插入几万行卡住页面。
+  function appendMoreGroups() {
+    if (moreHint) { moreHint.remove(); moreHint = null; }
+    const isContent = S.dupTab === 'content';
+    const q = filterInput.value.trim().toLowerCase();
+    const next = visGroups.slice(renderedGroups, renderedGroups + GROUP_PAGE);
+    for (const g of next) {
       const keeperPath = keeperPathOf(g.files);
       const unprotPaths = g.files.filter((f) => !isDupProtected(f.path)).map((f) => f.path);
       const gHead = h('div', { class: 'group-head' },
@@ -227,8 +247,30 @@ async function renderDedupe(host) {
       body.append(h('div', { class: 'group' }, gHead, h('table', { class: 'plain' }, h('tbody', null, fileRows(g.viewFiles, keeperPath)))));
       visibleCheckable.push(...g.viewFiles.filter((f) => !isDupProtected(f.path)).map((f) => f.path));
     }
+    renderedGroups += next.length;
+    if (renderedGroups < visGroups.length) {
+      moreHint = h('div', { class: 'muted small', style: 'padding:12px 2px;text-align:center', text: `已显示 ${renderedGroups} / ${visGroups.length} 组，向下滚动继续加载` });
+      body.append(moreHint);
+    }
     update();
   }
+
+  body.addEventListener('scroll', () => {
+    if (renderedGroups < visGroups.length && body.scrollTop + body.clientHeight >= body.scrollHeight - 240) appendMoreGroups();
+  });
+
+  // 任务（删除 / 撤销 / 队列）完成后由 core 回调：重新取分析数据并就地重绘，
+  // 保留保留策略、保护目录、筛选与页签，不再需要手动切走再切回本页。
+  setViewReloader(async () => {
+    const fresh = await loadAnalysis(false, true, false);
+    if (!fresh) return;
+    a = fresh;
+    body.scrollTop = 0;
+    renderIntro();
+    renderDupTabs();
+    applyDefaults();
+    render();
+  });
 
   applyDefaults();
   renderProtChips();

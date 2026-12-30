@@ -226,6 +226,8 @@ VIEWS.files = async (view) => {
       moreBtn,
       h('p', { class: 'muted small', style: 'padding:10px 16px;margin:0' }, '点文件夹名进入；可全局搜索；跨页或筛选后已勾选的项目会保留。')),
   );
+  // 任何任务（队列、撤销、其他页面发起）完成后就地重载当前列表，避免仍显示整理前的内容
+  setViewReloader(async () => { clearSel(); if (mode === 'search') await doSearch(); else await loadBrowse(true); });
   nav(S.cwd);
 
   async function getSelectedEntries() {
