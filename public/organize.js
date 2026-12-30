@@ -261,16 +261,19 @@ async function renderDedupe(host) {
 
   // 任务（删除 / 撤销 / 队列）完成后由 core 回调：重新取分析数据并就地重绘，
   // 保留保留策略、保护目录、筛选与页签，不再需要手动切走再切回本页。
-  setViewReloader(async () => {
+  const dedupeReloader = async () => {
+    if (!body.isConnected) return;
     const fresh = await loadAnalysis(false, true, false);
-    if (!fresh) return;
+    if (!fresh || !body.isConnected) return;
     a = fresh;
     body.scrollTop = 0;
     renderIntro();
     renderDupTabs();
     applyDefaults();
     render();
-  });
+  };
+  // 若 await loadAnalysis 期间用户已切走本页，host 已脱离文档，不注册覆盖新页面的重载回调
+  if (host.isConnected) setViewReloader(dedupeReloader);
 
   applyDefaults();
   renderProtChips();
